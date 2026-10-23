@@ -1,13 +1,21 @@
-function figHandle = plotModResult(modResult,visible,differenceSpectrumFlag)
+function figHandle = plotModResult(modResult,visible,differenceSpectrumFlag,modContrast)
 
-% Set the figure to visible unless we say otherwise
+% Set the figure to visible unless we say otherwise. Show the absolute
+% spectrum unless we say otherwise. Default to showing the maximum
+% modulation contrast unless this is set to a different value.
 if nargin==1
     visible = 'on';
     differenceSpectrumFlag = false;
+    modContrast = 1.0;
 end
 
 if nargin==2
     differenceSpectrumFlag = false;
+    modContrast = 1.0;
+end
+
+if nargin==3
+    modContrast = 1.0;
 end
 
 % Extract some elements
@@ -28,7 +36,8 @@ nPhotoClasses = length(photoreceptorClassNames);
 samplingNm = unique(diff(modResult.wavelengthsNm));
 
 % Create a figure with an appropriate title
-figName = sprintf([modResult.meta.photoreceptors(1).species ' ' whichDirection ': contrast = %2.2f'],contrastReceptorsBipolar(whichReceptorsToTarget(1)));
+photoContrast = contrastReceptorsBipolar(whichReceptorsToTarget(1)) * modContrast;
+figName = sprintf([modResult.meta.photoreceptors(1).species ' ' whichDirection ': contrast = %2.2f (mod contrast = %2.1f)'],photoContrast,modContrast);
 figHandle = figure('Visible',visible,'Name',figName);
 figuresize(900, 400,'pt');
 
@@ -52,11 +61,13 @@ hold on
 if differenceSpectrumFlag
     refSpectrum = backgroundSPD/samplingNm;
     plot(wavelengthsNm,zeros(size(refSpectrum)),'Color',[0.5 0.5 0.5],'LineWidth',2);
-    plot(wavelengthsNm,positiveModulationSPD/samplingNm-refSpectrum,'k','LineWidth',2);
-    plot(wavelengthsNm,negativeModulationSPD/samplingNm-refSpectrum,'r','LineWidth',2);
+    plot(wavelengthsNm,(positiveModulationSPD/samplingNm-refSpectrum)*modContrast,'k','LineWidth',2);
+    plot(wavelengthsNm,(negativeModulationSPD/samplingNm-refSpectrum)*modContrast,'r','LineWidth',2);
 else
-    plot(wavelengthsNm,positiveModulationSPD/samplingNm,'k','LineWidth',2);
-    plot(wavelengthsNm,negativeModulationSPD/samplingNm,'r','LineWidth',2);
+    posArm = (modContrast*(positiveModulationSPD-backgroundSPD)+backgroundSPD)/samplingNm;
+    negArm = (modContrast*(negativeModulationSPD-backgroundSPD)+backgroundSPD)/samplingNm;
+    plot(wavelengthsNm,posArm,'k','LineWidth',2);
+    plot(wavelengthsNm,negArm,'r','LineWidth',2);
     plot(wavelengthsNm,backgroundSPD/samplingNm,'Color',[0.5 0.5 0.5],'LineWidth',2);
 end
 title('Modulation spectra');
@@ -88,13 +99,13 @@ subplot(2,4,[3 4])
 c = 1:nPhotoClasses;
 barVec = zeros(1,nPhotoClasses);
 thisBar = barVec;
-thisBar(whichReceptorsToTarget) = contrastReceptorsBipolar(whichReceptorsToTarget);
+thisBar(whichReceptorsToTarget) = modContrast*contrastReceptorsBipolar(whichReceptorsToTarget);
 bar(c,thisBar,'FaceColor',[0.5 0.5 0.5],'EdgeColor','none');
 hold on
 thisBar = barVec;
-thisBar(whichReceptorsToIgnore) = contrastReceptorsBipolar(whichReceptorsToIgnore);
+thisBar(whichReceptorsToIgnore) = modContrast*contrastReceptorsBipolar(whichReceptorsToIgnore);
 bar(c,thisBar,'FaceColor','w','EdgeColor','k');
-thisBar = contrastReceptorsBipolar;
+thisBar = modContrast*contrastReceptorsBipolar;
 thisBar(whichReceptorsToTarget) = nan;
 thisBar(whichReceptorsToIgnore) = nan;
 bar(c,thisBar,'FaceColor','none','EdgeColor','r');
@@ -106,7 +117,7 @@ end
 a.XTick=1:nPhotoClasses;
 a.XTickLabel = photoreceptorClassNames;
 xlim([0.5 nPhotoClasses+0.5]);
-title(sprintf('Contrast: %2.3f',mean(abs(contrastReceptorsBipolar(whichReceptorsToTarget)))));
+title(sprintf('Contrast: %2.3f',modContrast*mean(abs(contrastReceptorsBipolar(whichReceptorsToTarget)))));
 ylabel('Contrast');
 
 % Chromaticity
@@ -125,8 +136,8 @@ xyYLocus = XYZToxyY(T_xyz);
 % Calculate the luminance and the chromaticities
 bg_photopicLuminanceCdM2_Y = T_xyz(2,:)*backgroundSPD;
 bg_chromaticity_xy = (T_xyz(1:2,:)*backgroundSPD/sum(T_xyz*backgroundSPD));
-modPos_chromaticity_xy = (T_xyz(1:2,:)*positiveModulationSPD/sum(T_xyz*positiveModulationSPD));
-modNeg_chromaticity_xy = (T_xyz(1:2,:)*negativeModulationSPD/sum(T_xyz*negativeModulationSPD));
+modPos_chromaticity_xy = (T_xyz(1:2,:)*modContrast*positiveModulationSPD/sum(T_xyz*modContrast*positiveModulationSPD));
+modNeg_chromaticity_xy = (T_xyz(1:2,:)*modContrast*negativeModulationSPD/sum(T_xyz*modContrast*negativeModulationSPD));
 
 % Plot the loci for each of the spectra
 plot(bg_chromaticity_xy(1), bg_chromaticity_xy(2), 'o','MarkerEdgeColor','w','MarkerFaceColor', [0.5 0.5 0.5],'LineWidth', 2, 'MarkerSize', 10);
