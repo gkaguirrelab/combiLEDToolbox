@@ -13,6 +13,14 @@
 // 16-bit value is converted into a 12-bit LED setting using 4-bit integer
 // sigma-delta dithering to achieve smooth sub-LSB transitions.
 //
+// To prevent invalid intermediate spectra caused by per-LED driver turn-on
+// and turn-off hysteresis, the firmware pre-computes the valid modulation
+// domain [uMinOff..uMaxOff] and [uMinOn..uMaxOn] whenever settings or gamma
+// tables change. Non-dark modulations clamp at these valid boundaries so no
+// LED drops out while others remain illuminated. Modulations with an all-zero
+// arm hold at true zero until all participating LEDs can ignite together at
+// uMinOn, and drop cleanly back to true zero together below uMinOff.
+//
 // The modulation is under the control of a waveform (e.g., sin, square) and
 // a frequency [Hz]. After setup, the code enters a run loop during which each
 // LED is updated sequentially. The waveform is used to define a 16-bit
@@ -23,7 +31,7 @@
 // microseconds over 400 kHz I2C). The routine attempts to update LEDs as
 // rapidly as possible (minLEDAddressTime = 150 microseconds) so that the
 // update rate is limited only by the I2C bus rather than computational
-// overhead (~250 microseconds per LED update). The program clock advances
+// overhead (~319 microseconds per LED update). The program clock advances
 // and, for each cycle, determines where we are in the waveform and updates
 // the settings on the next LED. As a consequence, different LEDs oscillate
 // at different phase delays of the waveform.
@@ -86,6 +94,9 @@
 //                      the conversion of the desired intensity level to the
 //                      corresponding device level for each LED. These parameters
 //                      are used to populate the gamma correction look-up table.
+//  ledOnThresh, ledOffThresh 8x1 uint16 arrays (0-65535, matching Direct Mode
+//                      LL echo values). Per-LED turn-on (from dark) and turn-off
+//                      (from light) driver hysteresis thresholds.
 //  fmWaveformIndex     Scalar. Defines the waveform profile to be used:
 //                        0 - no modulation (stay at background)
 //                        1 - sinusoid
@@ -123,7 +134,7 @@
 // Set this variable to use the built-in LED to simulate
 // the output of the Prizmatix device
 //
-bool simulatePrizmatix = true;
+bool simulatePrizmatix = false;
 ////////////////////////////////////////////////////////////////////////////////
 
 
@@ -195,6 +206,26 @@ bool bimodalModFlag = true;
 // The vector of settings used in direct mode
 uint16_t settingsDirect[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
+// Per-LED hardware driver hysteresis thresholds on the 0..65535 setting scale
+// (matching the integer value echoed by Direct Mode "LL" with gamma off).
+// ledOnThresh:  minimum setting that turns an LED ON from darkness.
+// ledOffThresh: setting at which an illuminated LED turns OFF.
+// Replace individual entries as each LED is measured.
+const uint16_t ledOnThresh[nLEDs]  = { 1139, 922, 1088, 986, 1370, 1050, 845, 1216 };
+const uint16_t ledOffThresh[nLEDs] = {  899, 866, 1058, 970, 1059,  935, 771,  987 };
+
+// Pre-computed valid modulation domain bounds in u (0 = settingsLow, 65535 = settingsHigh).
+// Recomputed whenever settingsLow/High, bimodalModFlag, or gammaTable change.
+uint16_t uMinOff = 0;
+uint16_t uMinOn  = 0;
+uint16_t uMaxOff = 65535U;
+uint16_t uMaxOn  = 65535U;
+bool lowArmIsAllZero  = true;
+bool highArmIsAllZero = false;
+bool spectrumIsOff    = false;
+uint8_t activeLedMask  = 0xFF;  // Bitmask of LEDs with settingsHigh != settingsLow
+uint8_t needTurnOnMask = 0x00;  // Active LEDs awaiting >= uMinOn after a dark->light jump
+
 // 4-bit integer sigma-delta dithering error accumulator (0..15 per LED).
 // Carries the sub-LSB remainder from 16-bit gamma output to 12-bit DAC output.
 uint8_t ditherError[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -226,14 +257,14 @@ uint8_t ledUpdateOrder[nLEDs] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 // A 33-column gamma table (uint16_t precision), PCHIP-interpolated from the
 // original 25-column calibration table.
 uint16_t gammaTable[nLEDs][nGammaLevels] = {
-  { 0, 1517, 3083, 4688, 6321, 7983, 9675, 11394, 13143, 14920, 16727, 18564, 20431, 22330, 24263, 26230, 28231, 30268, 32341, 34451, 36599, 38785, 41008, 43269, 45566, 47898, 50264, 52662, 55089, 57542, 60017, 62509, 65016 },
-  { 0, 944, 1943, 3006, 4143, 5351, 6628, 7976, 9395, 10883, 12442, 14072, 15772, 17543, 19385, 21299, 23286, 25346, 27480, 29688, 31971, 34331, 36766, 39278, 41869, 44538, 47286, 50113, 53021, 56010, 59079, 62229, 65462 },
-  { 0, 819, 1754, 2759, 3780, 4839, 5943, 7095, 8299, 9559, 10876, 12252, 13689, 15188, 16749, 18376, 20070, 21835, 23676, 25600, 27613, 29726, 31951, 34303, 36797, 39453, 42296, 45351, 48647, 52218, 56103, 60344, 64984 },
-  { 0, 665, 1416, 2249, 3158, 4147, 5217, 6369, 7603, 8916, 10307, 11774, 13314, 14926, 16606, 18354, 20172, 22058, 24016, 26049, 28164, 30367, 32670, 35084, 37625, 40311, 43165, 46212, 49478, 52997, 56807, 60951, 65468 },
-  { 0, 872, 1901, 3090, 4429, 5888, 7444, 9086, 10800, 12572, 14394, 16260, 18165, 20105, 22079, 24087, 26130, 28209, 30327, 32487, 34691, 36944, 39247, 41604, 44017, 46488, 49015, 51600, 54239, 56928, 59661, 62431, 65230 },
-  { 0, 1358, 3015, 4791, 6477, 8137, 9785, 11431, 13083, 14745, 16421, 18110, 19812, 21526, 23248, 24979, 26716, 28461, 30215, 31982, 33769, 35585, 37445, 39367, 41371, 43486, 45746, 48190, 50861, 53815, 57113, 60823, 65018 },
-  { 0, 995, 2296, 3773, 5244, 6754, 8308, 9908, 11554, 13244, 14976, 16745, 18546, 20374, 22223, 24090, 25972, 27866, 29775, 31701, 33649, 35629, 37654, 39743, 41914, 44195, 46622, 49230, 52062, 55172, 58696, 62278, 65535 },
-  { 0, 1345, 3060, 4995, 6942, 8926, 10936, 12966, 15009, 17058, 19111, 21165, 23218, 25268, 27316, 29362, 31408, 33454, 35502, 37556, 39616, 41686, 43766, 45859, 47967, 50090, 52229, 54383, 56552, 58733, 60924, 63120, 65317 }
+ { 0, 1023, 2292, 3668, 5134, 6677, 8285, 9951, 11666, 13427, 15228, 17070, 18950, 20868, 22827, 24827, 26870, 28959, 31095, 33281, 35517, 37805, 40143, 42532, 44968, 47448, 49965, 52512, 55080, 57656, 60225, 62771, 65535 },
+ { 0, 700, 1415, 2244, 3181, 4220, 5355, 6583, 7899, 9301, 10787, 12354, 14001, 15729, 17536, 19422, 21390, 23439, 25572, 27790, 30095, 32490, 34977, 37558, 40238, 43018, 45903, 48894, 51995, 55210, 58540, 61990, 65535 },
+ { 0, 908, 1881, 2909, 3989, 5121, 6301, 7531, 8808, 10134, 11508, 12934, 14412, 15945, 17538, 19194, 20919, 22717, 24597, 26566, 28632, 30804, 33094, 35512, 38071, 40784, 43667, 46734, 50003, 53492, 57220, 61207, 65535 },
+ { 0, 809, 1611, 2478, 3410, 4412, 5483, 6624, 7835, 9116, 10465, 11882, 13366, 14917, 16536, 18223, 19981, 21812, 23721, 25714, 27796, 29979, 32272, 34689, 37246, 39959, 42850, 45943, 49263, 52840, 56708, 60902, 65535 },
+ { 0, 1273, 2549, 3905, 5332, 6822, 8370, 9970, 11618, 13311, 15047, 16824, 18641, 20498, 22396, 24334, 26315, 28340, 30411, 32529, 34697, 36918, 39192, 41523, 43911, 46360, 48870, 51442, 54078, 56776, 59536, 62358, 65535 },
+ { 0, 1841, 3707, 5546, 7356, 9136, 10889, 12615, 14317, 16001, 17669, 19329, 20985, 22645, 24315, 26002, 27714, 29460, 31245, 33078, 34967, 36919, 38940, 41036, 43215, 45481, 47838, 50291, 52842, 55493, 58244, 61096, 65535 },
+ { 0, 712, 1665, 2851, 4222, 5739, 7366, 9074, 10839, 12643, 14472, 16316, 18168, 20026, 21891, 23765, 25655, 27568, 29513, 31500, 33541, 35647, 37830, 40102, 42473, 44953, 47550, 50272, 53121, 56101, 59210, 62444, 65535 },
+ { 0, 1498, 3597, 5657, 7692, 9711, 11720, 13726, 15732, 17739, 19747, 21756, 23765, 25770, 27769, 29761, 31741, 33710, 35665, 37607, 39536, 41455, 43369, 45284, 47209, 49155, 51136, 53170, 55277, 57481, 59811, 62298, 65535 },
 };
 
 // The index that defines the form of any amplitude modulation
@@ -315,6 +346,18 @@ inline uint16_t interpLUT(const uint16_t* table, uint16_t x, uint8_t shift, bool
   return (uint16_t)(v1 + (((v2 - v1) * (int32_t)frac) >> shift));
 }
 
+// Compute linear 16-bit target intensity for one LED at modulation coordinate u (0..65535)
+inline uint16_t calcTargetForLED(uint8_t ledIndex, uint16_t u) {
+  if (u == 0U) return settingsLow[ledIndex];
+  if (u == 65535U) return settingsHigh[ledIndex];
+  int32_t delta = (int32_t)settingsHigh[ledIndex] - (int32_t)settingsLow[ledIndex];
+  if (delta >= 0) {
+    return settingsLow[ledIndex] + (uint16_t)(((uint32_t)delta * u) >> 16);
+  } else {
+    return settingsLow[ledIndex] - (uint16_t)(((uint32_t)(-delta) * u) >> 16);
+  }
+}
+
 // Reset the 4-bit dithering error accumulators to zero
 void resetDither() {
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
@@ -336,6 +379,109 @@ void updatePhaseScales() {
   }
   amPhaseScale   = (amCycleDurMicroSecs > 0) ? (65536.0f / float(amCycleDurMicroSecs)) : 0.0f;
   rampPhaseScale = (rampDurMicroSecs > 0)    ? (65535.0f / float(rampDurMicroSecs))    : 0.0f;
+}
+
+// Pre-compute the valid domain of modulation coordinate u (0..65535) so that no
+// participating LED ever enters its deadband/hysteresis zone while others are on.
+// Adds 1 DAC step margin to off-thresholds and rounds up on-thresholds to the next
+// full 12-bit DAC step plus a (+256) turn-on margin so 4-bit dithering
+// never dips into the deadband and all LEDs ignite cleanly together.
+void updateValidDomain() {
+  const uint16_t onTurnOnMargin = 256U;  // 8 DAC steps (16-bit scale) above turn-on
+
+  lowArmIsAllZero  = true;
+  highArmIsAllZero = true;
+  uMinOff = 0U;
+  uMinOn  = 0U;
+  uMaxOff = 65535U;
+  uMaxOn  = 65535U;
+
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
+    if (settingsLow[ii]  > 0U) lowArmIsAllZero  = false;
+    if (settingsHigh[ii] > 0U) highArmIsAllZero = false;
+
+    // Pinned LEDs (including permanently-off LEDs) do not constrain u
+    if (settingsLow[ii] == settingsHigh[ii]) continue;
+
+    uint16_t onSafe  = ((ledOnThresh[ii] + 15U) & 0xFFF0U) + onTurnOnMargin;
+    uint16_t offSafe = ((ledOffThresh[ii] >> 4) + 1U) << 4;
+    if (onSafe  > 65520U) onSafe  = 65520U;
+    if (offSafe > 65520U) offSafe = 65520U;
+
+    if (settingsHigh[ii] > settingsLow[ii]) {
+      // LED increases with u -> constrains lower bounds (uMinOff, uMinOn)
+      uint16_t thresholds[2] = { offSafe, onSafe };
+      for (uint8_t t = 0; t < 2; t++) {
+        uint16_t thresh = thresholds[t];
+        uint16_t uReq;
+        if (interpLUT(gammaTable[ii], settingsLow[ii], gammaShift, true) >= thresh) {
+          uReq = 0U;
+        } else if (interpLUT(gammaTable[ii], settingsHigh[ii], gammaShift, true) < thresh) {
+          uReq = 65535U;
+        } else {
+          uint32_t lo = 0UL;
+          uint32_t hi = 65535UL;
+          while (lo < hi) {
+            uint16_t mid = (uint16_t)((lo + hi) >> 1);
+            uint16_t g = interpLUT(gammaTable[ii], calcTargetForLED(ii, mid), gammaShift, true);
+            if (g >= thresh) {
+              hi = mid;
+            } else {
+              lo = mid + 1UL;
+            }
+          }
+          uReq = (uint16_t)lo;
+        }
+        if (t == 0) {
+          if (uReq > uMinOff) uMinOff = uReq;
+        } else {
+          if (uReq > uMinOn) uMinOn = uReq;
+        }
+      }
+    } else {
+      // LED decreases with u (opponent arm) -> constrains upper bounds (uMaxOff, uMaxOn)
+      uint16_t thresholds[2] = { offSafe, onSafe };
+      for (uint8_t t = 0; t < 2; t++) {
+        uint16_t thresh = thresholds[t];
+        uint16_t uReq;
+        if (interpLUT(gammaTable[ii], settingsHigh[ii], gammaShift, true) >= thresh) {
+          uReq = 65535U;
+        } else if (interpLUT(gammaTable[ii], settingsLow[ii], gammaShift, true) < thresh) {
+          uReq = 0U;
+        } else {
+          uint32_t lo = 0UL;
+          uint32_t hi = 65535UL;
+          while (lo < hi) {
+            uint16_t mid = (uint16_t)((lo + hi + 1UL) >> 1);
+            uint16_t g = interpLUT(gammaTable[ii], calcTargetForLED(ii, mid), gammaShift, true);
+            if (g >= thresh) {
+              lo = mid;
+            } else {
+              hi = mid - 1UL;
+            }
+          }
+          uReq = (uint16_t)lo;
+        }
+        if (t == 0) {
+          if (uReq < uMaxOff) uMaxOff = uReq;
+        } else {
+          if (uReq < uMaxOn) uMaxOn = uReq;
+        }
+      }
+    }
+  }
+
+  // Guard against impossible opponent configurations where valid intervals do not overlap
+  if (uMinOff > uMaxOff) {
+    uint16_t mid = (uint16_t)(((uint32_t)uMinOff + (uint32_t)uMaxOff) >> 1);
+    uMinOff = mid;
+    uMaxOff = mid;
+  }
+  if (uMinOn > uMaxOn) {
+    uint16_t mid = (uint16_t)(((uint32_t)uMinOn + (uint32_t)uMaxOn) >> 1);
+    uMinOn = mid;
+    uMaxOn = mid;
+  }
 }
 
 // setup
@@ -366,6 +512,8 @@ void setup() {
   updateBackgroundSettings();
   // Check which LEDs are "active"
   identifyActiveLEDs();
+  // Compute valid modulation domain bounds for hysteresis protection
+  updateValidDomain();
   // Populate the ramp modulation table
   updateRampModTable();
   // Populate the amplitude modulation table
@@ -681,12 +829,14 @@ void getConfig() {
     }
     updateBackgroundSettings();
     identifyActiveLEDs();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "GP", 2) == 0) {
     Serial.println(F("GP:"));
     clearInputString();
     updateGammaTable();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "UM", 2) == 0) {
@@ -697,6 +847,7 @@ void getConfig() {
     Serial.println(F("unimodal mod"));
     updateBackgroundSettings();
     identifyActiveLEDs();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "BM", 2) == 0) {
@@ -707,6 +858,7 @@ void getConfig() {
     Serial.println(F("bimodal mod"));
     updateBackgroundSettings();
     identifyActiveLEDs();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "BD", 2) == 0) {
@@ -903,10 +1055,12 @@ void updateCompoundRange() {
 
 void identifyActiveLEDs() {
   nActiveLEDs = 0;
+  activeLedMask = 0;
   // Identify those LEDs that are pinned and remove them from the active list
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
     if (settingsHigh[ii] != settingsLow[ii]) {
       ledUpdateOrder[nActiveLEDs] = ii;
+      activeLedMask |= (1U << ii);
       nActiveLEDs++;
     }
   }
@@ -924,6 +1078,8 @@ void updateBackgroundSettings() {
 
 void setToDirectSettings() {
   resetDither();
+  spectrumIsOff = true;
+  needTurnOnMask = 0;
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
     // Get the setting for this LED
     uint16_t val = settingsDirect[ii];
@@ -931,6 +1087,7 @@ void setToDirectSettings() {
     if (gammaCorrectInDirectMode) {
       val = interpLUT(gammaTable[ii], val, gammaShift, true);
     }
+    if (val > 0U) spectrumIsOff = false;
     // Convert the 16-bit setting to a 12-bit integer
     int settingLED = (int)(((uint32_t)val * maxLevelVal + 32767UL) / settingScale);
     if (simulatePrizmatix) {
@@ -947,9 +1104,23 @@ void setToDirectSettings() {
 
 void setToBackground() {
   resetDither();
+  needTurnOnMask = 0;
+
+  // Determine the valid modulation coordinate u for the background state
+  uint16_t uBg = bimodalModFlag ? 32768U : 0U;
+  if ((uBg == 0U && lowArmIsAllZero) || (uBg == 65535U && highArmIsAllZero)) {
+    setToOff();
+    return;
+  }
+
+  // Clamp background into the valid turn-on domain so all active LEDs ignite cleanly
+  uBg = constrain(uBg, uMinOn, uMaxOn);
+  spectrumIsOff = false;
+
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
-    // Get the background setting for this LED and apply gamma correction
-    uint16_t val = interpLUT(gammaTable[ii], background[ii], gammaShift, true);
+    // Get the valid background setting for this LED and apply gamma correction
+    uint16_t target = calcTargetForLED(ii, uBg);
+    uint16_t val = interpLUT(gammaTable[ii], target, gammaShift, true);
     // Convert the 16-bit setting to a 12-bit integer
     int settingLED = (int)(((uint32_t)val * maxLevelVal + 32767UL) / settingScale);
     if (simulatePrizmatix) {
@@ -966,6 +1137,8 @@ void setToBackground() {
 
 void setToOff() {
   resetDither();
+  spectrumIsOff = true;
+  needTurnOnMask = 0;
   if (simulatePrizmatix) {
     // Use the built in Arduino LED, which has a binary state
     digitalWrite(LED_BUILTIN, LOW);
@@ -978,57 +1151,107 @@ void setToOff() {
 }
 
 void updateLED(uint16_t fmPhase, uint16_t amPhase, uint16_t rampPhase, uint8_t ledIndex) {
-  // Get the FM level (0..65535); uint16_t addition wraps phase modulo 65536 automatically
+  // 1. Get the FM level (0..65535); uint16_t addition wraps phase modulo 65536 automatically
   uint16_t level = interpLUT(fmModTable, fmPhase + fmPhaseOffsetU16, fmShift, interpolateFmWaveform);
 
-  // Calculate the modulation magnitude and signed delta differently for
-  // unimodal vs. bimodal modulation (supports opponent settingsHigh < settingsLow)
+  // 2. Compute modulation magnitude and apply contrast, AM, and Ramp (skipping inactive terms)
+  bool isPos = true;
   uint32_t mag;
-  int32_t delta;
-  uint16_t base;
-
   if (bimodalModFlag) {
-    // Work with levels centered around midpoint (32768)
-    bool isPos = (level >= 32768U);
+    isPos = (level >= 32768U);
     mag = isPos ? (level - 32768U) : (32768U - level);  // 0..32768
-    base = background[ledIndex];
-    delta = isPos ? ((int32_t)settingsHigh[ledIndex] - (int32_t)base)
-                  : ((int32_t)settingsLow[ledIndex]  - (int32_t)base);
   } else {
-    // Unimodal modulation from settingsLow to settingsHigh
     mag = level;                                        // 0..65535
-    base = settingsLow[ledIndex];
-    delta = (int32_t)settingsHigh[ledIndex] - (int32_t)base;
   }
 
-  // Scale according to the fmContrast value (skip if 1.0)
   if (fmContrastU16 < 65535U) {
     mag = (mag * fmContrastU16) >> 16;
   }
-  // Apply any amplitude modulation (skip if inactive)
   if (amWaveformIndex > 0) {
     uint16_t amVal = interpLUT(amModTable, amPhase + amPhaseOffsetU16, amShift, interpolateAmWaveform);
     mag = (mag * amVal) >> 16;
   }
-  // Apply any ramp modulation (skip if inactive)
   if ((rampWaveformIndex > 0) && (modDurMicroSecs > 0)) {
     uint16_t rampVal = interpLUT(rampModTable, rampPhase, rampShift, interpolateRampWaveform);
     mag = (mag * rampVal) >> 16;
   }
 
-  // Compute the 16-bit linear target intensity (0..65535)
-  uint8_t scaleShift = bimodalModFlag ? 15 : 16;
-  uint32_t absDelta = (delta >= 0) ? (uint32_t)delta : (uint32_t)(-delta);
-  uint16_t step = (uint16_t)((absDelta * mag) >> scaleShift);
-  uint16_t target = (delta >= 0) ? (base + step) : (base - step);
+  // 3. Map to unified modulation coordinate u in [0, 65535] (0 = settingsLow, 65535 = settingsHigh)
+  uint16_t u;
+  if (bimodalModFlag) {
+    if (isPos) {
+      u = (mag >= 32767UL) ? 65535U : (uint16_t)(32768UL + mag);
+    } else {
+      u = (mag >= 32768UL) ? 0U : (uint16_t)(32768UL - mag);
+    }
+  } else {
+    u = (uint16_t)mag;
+  }
 
-  // Gamma correct the target intensity using the 33-point LUT
+  // 4. Enforce the valid spectral domain and driver hysteresis
+  if (lowArmIsAllZero && !highArmIsAllZero) {
+    if (spectrumIsOff) {
+      if (u >= uMinOn) {
+        if (u > uMaxOn) u = uMaxOn;
+        spectrumIsOff = false;
+        needTurnOnMask = activeLedMask & ~(1U << ledIndex);
+      } else {
+        u = 0U;  // Remain at true zero until all active LEDs can turn on together
+      }
+    } else if (needTurnOnMask != 0U) {
+      // Ensure every active LED receives >= uMinOn during the turn-on sweep
+      u = constrain(u, uMinOn, uMaxOn);
+      needTurnOnMask &= ~(1U << ledIndex);
+    } else {
+      if (u < uMinOff) {
+        spectrumIsOff = true;
+        u = 0U;  // Snap cleanly to true zero before any LED drops out
+      } else if (u > uMaxOff) {
+        u = uMaxOff;
+      }
+    }
+  } else if (highArmIsAllZero && !lowArmIsAllZero) {
+    if (spectrumIsOff) {
+      if (u <= uMaxOn) {
+        if (u < uMinOn) u = uMinOn;
+        spectrumIsOff = false;
+        needTurnOnMask = activeLedMask & ~(1U << ledIndex);
+      } else {
+        u = 65535U;  // Remain at true zero (high arm)
+      }
+    } else if (needTurnOnMask != 0U) {
+      u = constrain(u, uMinOn, uMaxOn);
+      needTurnOnMask &= ~(1U << ledIndex);
+    } else {
+      if (u > uMaxOff) {
+        spectrumIsOff = true;
+        u = 65535U;
+      } else if (u < uMinOff) {
+        u = uMinOff;
+      }
+    }
+  } else if (!lowArmIsAllZero && !highArmIsAllZero) {
+    // Non-dark modulation: clamp to valid boundaries so no LED ever drops out
+    if (spectrumIsOff) {
+      spectrumIsOff = false;
+      needTurnOnMask = activeLedMask;
+    }
+    if (needTurnOnMask != 0U) {
+      u = constrain(u, uMinOn, uMaxOn);
+      needTurnOnMask &= ~(1U << ledIndex);
+    } else {
+      u = constrain(u, uMinOff, uMaxOff);
+    }
+  }
+
+  // 5. Compute the 16-bit linear target intensity for this LED and apply gamma correction
+  uint16_t target = calcTargetForLED(ledIndex, u);
   uint16_t gammaOut = interpLUT(gammaTable[ledIndex], target, gammaShift, true);
 
-  // Convert the 16-bit gamma-corrected level to a 12-bit integer using
-  // 4-bit integer sigma-delta dithering (16 sub-levels per DAC step)
+  // 6. Convert the 16-bit gamma-corrected level to a 12-bit integer using
+  //    4-bit integer sigma-delta dithering (16 sub-levels per DAC step)
   int settingLED = 0;
-  if (gammaOut == 0) {
+  if (gammaOut == 0U) {
     ditherError[ledIndex] = 0;
   } else if (gammaOut >= 65520U) {
     settingLED = maxLevelVal;
