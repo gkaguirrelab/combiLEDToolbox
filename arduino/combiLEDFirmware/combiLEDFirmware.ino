@@ -1002,10 +1002,10 @@ void getRun() {
       updateCount = 0;
     }
     if (strncmp(inputString, "SP", 2) == 0) {
+      unsigned long currentTime = micros();
       setToBackground();
       modulationState = false;
-      unsigned long currentTime = micros();
-      float timePerCycle = (updateCount > 0) ? (float(currentTime - modulationStartTime) / float(updateCount)) : 0.0f;
+      float timePerCycle = (updateCount > 0) ? ((float(currentTime - modulationStartTime) / float(updateCount)) / clockAdjustFactor) : 0.0f;
       Serial.print(F("microsecs/LED update: "));
       Serial.println(timePerCycle);
     }
@@ -1480,14 +1480,18 @@ float measureLEDUpdateTime() {
 
   // Save state modified during the test
   float savedFmContrast = fmContrast;
+  uint16_t savedFmContrastU16 = fmContrastU16;
   fmContrast = 0.0f;
+  fmContrastU16 = 0U;
 
   // Guard against nActiveLEDs == 0 (if all settingsHigh == settingsLow)
-  int nTestLEDs = (nActiveLEDs > 0) ? nActiveLEDs : nLEDs;
+  uint8_t nTestLEDs = (nActiveLEDs > 0) ? nActiveLEDs : nLEDs;
   uint8_t testCycleIdx = 0;
 
   unsigned long testStartTime = 0;
   unsigned long testEndTime = 0;
+  unsigned long testFmCycleStartTime = 0;
+  unsigned long testAmCycleStartTime = 0;
   unsigned long testLastUpdateTime = micros();
   unsigned int testUpdateCount = 0;
 
@@ -1496,11 +1500,13 @@ float measureLEDUpdateTime() {
     pollSerialPort();
 
     unsigned long currentTime = micros();
-    if ((currentTime - testLastUpdateTime) > minLEDAddressTime) {
+    if ((currentTime - testLastUpdateTime) >= (unsigned long)minLEDAddressTime) {
       // Mark the exact start of update #1 and end at the start of update #(N+1)
       // to measure N full inter-update intervals without startup-wait bias
       if (testUpdateCount == 0) {
         testStartTime = currentTime;
+        testFmCycleStartTime = currentTime;
+        testAmCycleStartTime = currentTime;
       } else if (testUpdateCount >= nTestUpdates) {
         testEndTime = currentTime;
         break;
@@ -1508,41 +1514,48 @@ float measureLEDUpdateTime() {
 
       unsigned long elapsedTime = currentTime - testStartTime;
 
-      // Determine where we are in the fm cycle
-      unsigned long fmCycleTime = (elapsedTime % fmCycleDurMicroSecs);
-      float fmCyclePhase = float(fmCycleTime) * recip_fmCycleDurMicroSecs;
+      // Determine where we are in the fm cycle (matching loop() fixed-point math)
+      while ((currentTime - testFmCycleStartTime) >= fmCycleDurMicroSecs) {
+        testFmCycleStartTime += fmCycleDurMicroSecs;
+      }
+      uint32_t fmDt = (currentTime - testFmCycleStartTime) >> fmPhaseShift;
+      uint16_t fmPhase = (uint16_t)((fmDt * fmPhaseScaleFP) >> 16);
 
       // Determine where we are in the am cycle if active
-      float amCyclePhase = 0;
+      uint16_t amPhase = 0;
       if (amWaveformIndex > 0) {
-        unsigned long amCycleTime = (elapsedTime % amCycleDurMicroSecs);
-        amCyclePhase = float(amCycleTime) * recip_amCycleDurMicroSecs;
+        while ((currentTime - testAmCycleStartTime) >= amCycleDurMicroSecs) {
+          testAmCycleStartTime += amCycleDurMicroSecs;
+        }
+        amPhase = (uint16_t)(float(currentTime - testAmCycleStartTime) * amPhaseScale);
       }
 
       // Determine where we are in the ramp cycle if active
-      float rampCyclePhase = 1;
+      uint16_t rampPhase = 65535U;
       if ((rampWaveformIndex > 0) && (modDurMicroSecs > 0)) {
         if (elapsedTime < rampDurMicroSecs) {
-          rampCyclePhase = 1 - float(rampDurMicroSecs - elapsedTime) * recip_rampDurMicroSecs;
-        }
-        if ((modDurMicroSecs - elapsedTime) < rampDurMicroSecs) {
-          rampCyclePhase = float(modDurMicroSecs - elapsedTime) * recip_rampDurMicroSecs;
+          rampPhase = (uint16_t)(float(elapsedTime) * rampPhaseScale);
+        } else if ((modDurMicroSecs > elapsedTime) && ((modDurMicroSecs - elapsedTime) < rampDurMicroSecs)) {
+          rampPhase = (uint16_t)(float(modDurMicroSecs - elapsedTime) * rampPhaseScale);
         }
       }
 
       testLastUpdateTime = currentTime;
 
-      int ledIdx = (nActiveLEDs > 0) ? ledUpdateOrder[testCycleIdx] : testCycleIdx;
-      updateLED(fmCyclePhase, amCyclePhase, rampCyclePhase, ledIdx);
+      uint8_t ledIdx = (nActiveLEDs > 0) ? ledUpdateOrder[testCycleIdx] : testCycleIdx;
+      updateLED(fmPhase, amPhase, rampPhase, ledIdx);
 
       testUpdateCount++;
       testCycleIdx++;
-      testCycleIdx = testCycleIdx % nTestLEDs;
+      if (testCycleIdx >= nTestLEDs) {
+        testCycleIdx = 0;
+      }
     }
   }
 
   // Restore saved contrast
   fmContrast = savedFmContrast;
+  fmContrastU16 = savedFmContrastU16;
 
   // Convert raw Arduino micros() per update to true wall-clock microseconds
   float timePerUpdate = (float(testEndTime - testStartTime) / float(nTestUpdates)) / clockAdjustFactor;
