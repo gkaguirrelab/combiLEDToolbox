@@ -210,9 +210,9 @@ uint16_t settingsDirect[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 // (matching the integer value echoed by Direct Mode "LL" with gamma off).
 // ledOnThresh:  minimum setting that turns an LED ON from darkness.
 // ledOffThresh: setting at which an illuminated LED turns OFF.
-// Replace individual entries as each LED is measured.
-const uint16_t ledOnThresh[nLEDs]  = { 1139, 922, 1088, 986, 1370, 1050, 845, 1216 };
-const uint16_t ledOffThresh[nLEDs] = {  899, 866, 1058, 970, 1059,  935, 771,  987 };
+// Update these default values using the LT command.
+uint16_t ledOnThresh[nLEDs]  = { 1139, 922, 1088, 986, 1370, 1050, 845, 1216 };
+uint16_t ledOffThresh[nLEDs] = {  899, 866, 1058, 970, 1059,  935, 771,  987 };
 
 // Pre-computed valid modulation domain bounds in u (0 = settingsLow, 65535 = settingsHigh).
 // Recomputed whenever settingsLow/High, bimodalModFlag, or gammaTable change.
@@ -869,6 +869,28 @@ void getConfig() {
     float dur = atof(inputString);
     blinkDurMicroSecs = round(clockAdjustFactor * 1e6 * dur);
     Serial.println(dur);
+  }
+  if (strncmp(inputString, "LT", 2) == 0) {
+    // Per-LED hysteresis thresholds (0..65535 integer scale),
+    // first ledOnThresh, then ledOffThresh.
+    Serial.println(F("LT:"));
+    clearInputString();
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
+      waitForNewString();
+      long tempVal = constrain(atol(inputString), 0L, (long)settingScale);
+      ledOnThresh[ii] = (uint16_t)tempVal;
+      Serial.println(ledOnThresh[ii]);
+      clearInputString();
+    }
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
+      waitForNewString();
+      long tempVal = constrain(atol(inputString), 0L, (long)settingScale);
+      ledOffThresh[ii] = (uint16_t)tempVal;
+      Serial.println(ledOffThresh[ii]);
+      clearInputString();
+    }
+    updateValidDomain();
+    setToBackground();
   }
   if (strncmp(inputString, "CT", 2) == 0) {
     // Return arduino clock time in microseconds
