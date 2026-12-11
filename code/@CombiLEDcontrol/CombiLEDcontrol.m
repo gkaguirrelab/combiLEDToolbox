@@ -62,7 +62,7 @@ classdef CombiLEDcontrol < handle
             % If a cal or modResult was passed, set the gamma table. If
             % both were passed, use the modResult
             gammaTable = [];
-            if ~empty(p.Results.cal)
+            if ~isempty(p.Results.cal)
                 calCombiID = p.Results.cal.describe.displayDeviceName;
                 if strcmp(obj.identifierString,calCombiID)
                     gammaTable = p.Results.cal.processedData.gammaTable;
@@ -70,7 +70,7 @@ classdef CombiLEDcontrol < handle
                     error('Passed cal does not match this CombiLED ID');
                 end
             end
-            if ~empty(p.Results.modResult)
+            if ~isempty(p.Results.modResult)
                 calCombiID = p.Results.modResult.meta.cal.describe.displayDeviceName;
                 if strcmp(obj.identifierString,calCombiID)
                     gammaTable = p.Results.modResult.meta.cal.processedData.gammaTable;
@@ -84,7 +84,7 @@ classdef CombiLEDcontrol < handle
 
             % Look for a vals file for this combiLED and update the
             % corresponding settings if available
-            calDir = fullfile(tbLocateToolbox('combiLEDToolbox'),cal);
+            calDir = fullfile(tbLocateToolbox('combiLEDToolbox'),'cal');
             valFile = ['CombiLEDVals_' obj.identifierString '.mat'];
             if isfile(fullfile(calDir,valFile))
                 load(fullfile(calDir,valFile),'CombiLEDVals');
@@ -129,7 +129,7 @@ classdef CombiLEDcontrol < handle
         clockAdjustFactor = calcClockAdjustFactor(obj)
         setClockAdjustFactor(obj,clockAdjustFactor)
         setLedThresholds(obj, ledOnThresh, ledOffThresh)
-        timePerLEDUpdateMicroSecs = getTimePerLEDUpdate(obj)
+        timePerLEDUpdateMicroSecs = calcTimePerLEDUpdate(obj)
         contrastScale = calcContrastAttenuation(obj,frequencies)
 
     end

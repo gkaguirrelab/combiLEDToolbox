@@ -1,8 +1,8 @@
-function timePerLEDUpdateMicroSecs = getTimePerLEDUpdate(obj)
+function timePerLEDUpdateMicroSecs = calcTimePerLEDUpdate(obj)
 % Empirically measure and store the LED update time in microseconds
 %
 % Syntax:
-%   timePerLEDUpdateMicroSecs = obj.getTimePerLEDUpdate()
+%   timePerLEDUpdateMicroSecs = obj.calcTimePerLEDUpdate()
 %
 % Description:
 %   Queries the CombiLED in CONFIG mode using the 'UT' command, which
