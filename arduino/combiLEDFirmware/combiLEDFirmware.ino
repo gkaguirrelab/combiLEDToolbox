@@ -897,7 +897,13 @@ void getConfig() {
     clearInputString();
     Serial.println(micros());
   }
-  if (strncmp(inputString, "CF", 2) == 0) {
+if (strncmp(inputString, "UT", 2) == 0) {
+    // Empirically measure and return the LED update time in microseconds
+    clearInputString();
+    float timePerUpdate = measureLEDUpdateTime();
+    Serial.println(timePerUpdate, 2);
+  }
+    if (strncmp(inputString, "CF", 2) == 0) {
     // Pass a clock adjust factor
     Serial.println(F("CF:"));
     clearInputString();
@@ -1464,6 +1470,83 @@ void updateDurVariables(float oldClockAdjustFactor, float newClockAdjustFactor) 
 
   // Update the pre-computed phase scale variables
   updatePhaseScales();
+}
+
+float measureLEDUpdateTime() {
+  // Measure the empirical LED update interval (in wall-clock microseconds)
+  // by executing the RUN-mode timing and I2C write path with fmContrast = 0
+  // so each LED is rewritten with its current background setting.
+  const unsigned int nTestUpdates = 240;  // ~75 ms at 310 us/LED; divisible by 1..6, 8
+
+  // Save state modified during the test
+  float savedFmContrast = fmContrast;
+  fmContrast = 0.0f;
+
+  // Guard against nActiveLEDs == 0 (if all settingsHigh == settingsLow)
+  int nTestLEDs = (nActiveLEDs > 0) ? nActiveLEDs : nLEDs;
+  uint8_t testCycleIdx = 0;
+
+  unsigned long testStartTime = 0;
+  unsigned long testEndTime = 0;
+  unsigned long testLastUpdateTime = micros();
+  unsigned int testUpdateCount = 0;
+
+  while (true) {
+    // Match RUN-mode serial polling overhead
+    pollSerialPort();
+
+    unsigned long currentTime = micros();
+    if ((currentTime - testLastUpdateTime) > minLEDAddressTime) {
+      // Mark the exact start of update #1 and end at the start of update #(N+1)
+      // to measure N full inter-update intervals without startup-wait bias
+      if (testUpdateCount == 0) {
+        testStartTime = currentTime;
+      } else if (testUpdateCount >= nTestUpdates) {
+        testEndTime = currentTime;
+        break;
+      }
+
+      unsigned long elapsedTime = currentTime - testStartTime;
+
+      // Determine where we are in the fm cycle
+      unsigned long fmCycleTime = (elapsedTime % fmCycleDurMicroSecs);
+      float fmCyclePhase = float(fmCycleTime) * recip_fmCycleDurMicroSecs;
+
+      // Determine where we are in the am cycle if active
+      float amCyclePhase = 0;
+      if (amWaveformIndex > 0) {
+        unsigned long amCycleTime = (elapsedTime % amCycleDurMicroSecs);
+        amCyclePhase = float(amCycleTime) * recip_amCycleDurMicroSecs;
+      }
+
+      // Determine where we are in the ramp cycle if active
+      float rampCyclePhase = 1;
+      if ((rampWaveformIndex > 0) && (modDurMicroSecs > 0)) {
+        if (elapsedTime < rampDurMicroSecs) {
+          rampCyclePhase = 1 - float(rampDurMicroSecs - elapsedTime) * recip_rampDurMicroSecs;
+        }
+        if ((modDurMicroSecs - elapsedTime) < rampDurMicroSecs) {
+          rampCyclePhase = float(modDurMicroSecs - elapsedTime) * recip_rampDurMicroSecs;
+        }
+      }
+
+      testLastUpdateTime = currentTime;
+
+      int ledIdx = (nActiveLEDs > 0) ? ledUpdateOrder[testCycleIdx] : testCycleIdx;
+      updateLED(fmCyclePhase, amCyclePhase, rampCyclePhase, ledIdx);
+
+      testUpdateCount++;
+      testCycleIdx++;
+      testCycleIdx = testCycleIdx % nTestLEDs;
+    }
+  }
+
+  // Restore saved contrast
+  fmContrast = savedFmContrast;
+
+  // Convert raw Arduino micros() per update to true wall-clock microseconds
+  float timePerUpdate = (float(testEndTime - testStartTime) / float(nTestUpdates)) / clockAdjustFactor;
+  return timePerUpdate;
 }
 
 float phaseWrap(float phase) {

@@ -22,6 +22,7 @@ classdef CombiLEDcontrol < handle
         serialObj
         deviceState
         clockAdjustFactor = 1
+        timePerLEDUpdateMicroSecs = []
         settingsHigh = [1,1,1,1,1,1,1,1]
         settingsLow = [0,0,0,0,0,0,0,0]
         identifierString % String returned by Arduino that uniquely identifies a given CombiLED
@@ -128,6 +129,8 @@ classdef CombiLEDcontrol < handle
         clockAdjustFactor = calcClockAdjustFactor(obj)
         setClockAdjustFactor(obj,clockAdjustFactor)
         setLedThresholds(obj, ledOnThresh, ledOffThresh)
+        timePerLEDUpdateMicroSecs = getTimePerLEDUpdate(obj)
+        contrastScale = calcContrastAttenuation(obj,frequencies)
 
     end
 end
