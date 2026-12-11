@@ -48,6 +48,8 @@ classdef CombiLEDcontrol < handle
             % input parser
             p = inputParser; p.KeepUnmatched = false;
             p.addParameter('verbose',false,@islogical);
+            p.addParameter('cal',[],@isstruct);
+            p.addParameter('modResult',[],@isstruct);
             p.parse(varargin{:})
 
             % Store the verbosity
@@ -56,14 +58,46 @@ classdef CombiLEDcontrol < handle
             % Open the serial port
             obj.serialOpen;
 
-            % Send the default gammaTable
-            gammaTableFileName = fullfile(fileparts(mfilename('fullpath')),'defaultGammaTable.mat');
-            load(gammaTableFileName,'gammaTable');
-            obj.setGamma(gammaTable);
+            % If a cal or modResult was passed, set the gamma table. If
+            % both were passed, use the modResult
+            gammaTable = [];
+            if ~empty(p.Results.cal)
+                calCombiID = p.Results.cal.describe.displayDeviceName;
+                if strcmp(obj.identifierString,calCombiID)
+                    gammaTable = p.Results.cal.processedData.gammaTable;
+                else
+                    error('Passed cal does not match this CombiLED ID');
+                end
+            end
+            if ~empty(p.Results.modResult)
+                calCombiID = p.Results.modResult.meta.cal.describe.displayDeviceName;
+                if strcmp(obj.identifierString,calCombiID)
+                    gammaTable = p.Results.modResult.meta.cal.processedData.gammaTable;
+                else
+                    error('Passed modResult does not match this CombiLED ID');
+                end
+            end
+            if ~isempty(gammaTable)
+                obj.setGamma(gammaTable);
+            end
+
+            % Look for a vals file for this combiLED and update the
+            % corresponding settings if available
+            calDir = fullfile(tbLocateToolbox('combiLEDToolbox'),cal);
+            valFile = ['CombiLEDVals_' obj.identifierString '.mat'];
+            if isfile(fullfile(calDir,valFile))
+                load(fullfile(calDir,valFile),'CombiLEDVals');
+                if strcmp(obj.identifierString,CombiLEDVals.ID)
+                    obj.setClockAdjustFactor(CombiLEDVals.clockAdjustFactor);
+                    obj.setLedThresholds(CombiLEDVals.ledOnThresh, CombiLEDVals.ledOffThresh);
+                else
+                    error('Strangely, the CombiLED ID in the vals file does not match its file name');
+                end
+            end
 
         end
 
-        % Required methds
+        % Required methods
         serialOpen(obj)
         serialClose(obj)
         setPrimaries(obj,settings)
@@ -93,6 +127,7 @@ classdef CombiLEDcontrol < handle
         quantErrorFlagByPrimary = checkForQuantizationError(obj,contrast,bitDepth)
         clockAdjustFactor = calcClockAdjustFactor(obj)
         setClockAdjustFactor(obj,clockAdjustFactor)
+        setLedThresholds(obj, ledOnThresh, ledOffThresh)
 
     end
 end

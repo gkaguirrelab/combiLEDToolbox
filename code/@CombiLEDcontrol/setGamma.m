@@ -51,19 +51,21 @@ end
 % generate the table and stick it in the arduino firmware as the default
 % table
 %{
-settingScale = 65535; % Max 16 bit integer value
+settingScale = 65535; % Max 16-bit integer value
+nGammaLevels = 33;
 for ii = 1:obj.nPrimaries
     str = '{ ';
-    for jj=0:24
-        output = 0;
-        if jj>0
-            input = jj/24;
-            for kk=1:obj.nGammaParams
-                output = output + gammaParams(ii,kk) * input^(obj.nGammaParams-kk);
-            end
+    for jj = 0:(nGammaLevels-1)
+        if jj == 0
+            output = 0;
+        elseif jj == (nGammaLevels-1)
+            output = settingScale;
+        else
+            input = jj / (nGammaLevels-1);
+            val = polyval(gammaParams(ii,:), input);
+            output = min(max(round(val * settingScale), 0), settingScale);
         end
-        output = round(output*1e4);
-        str = [str sprintf('%d, ',output)];
+        str = [str sprintf('%d, ', output)];
     end
     str = [str(1:end-2) ' },\n'];
     fprintf(str);

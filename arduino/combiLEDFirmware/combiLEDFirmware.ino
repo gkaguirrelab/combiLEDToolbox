@@ -9,28 +9,39 @@
 // of each LED between 0 and 1 with 1e-4 precision. A temporal waveform
 // defines a linear transition between the high and the low state,
 // producing (for example) a change in luminance or L–M contrast. Gamma
-// correction is performed on device, and the resulting floating value
-// is cast into a 12 bit LED setting.
+// correction is performed on device via a look-up table, and the resulting
+// 16-bit value is converted into a 12-bit LED setting using 4-bit integer
+// sigma-delta dithering to achieve smooth sub-LSB transitions.
+//
+// To prevent invalid intermediate spectra caused by per-LED driver turn-on
+// and turn-off hysteresis, the firmware pre-computes the valid modulation
+// domain [uMinOff..uMaxOff] and [uMinOn..uMaxOn] whenever settings or gamma
+// tables change. Non-dark modulations clamp at these valid boundaries so no
+// LED drops out while others remain illuminated. Modulations with an all-zero
+// arm hold at true zero until all participating LEDs can ignite together at
+// uMinOn, and drop cleanly back to true zero together below uMinOff.
 //
 // The modulation is under the control of a waveform (e.g., sin, square) and
 // a frequency [Hz]. After setup, the code enters a run loop during which each
-// LED is updated sequentially. The waveform is used to define a floating
-// point level (0-1), which is mapped between the low and high setting values.
+// LED is updated sequentially. The waveform is used to define a 16-bit
+// fixed-point level (0-65535), which is mapped between the low and high
+// setting values using integer arithmetic for maximum update speed.
 //
-// There is a minimum amount of time required to address an LED (about 250
-// microseconds). The routine will attempt to update LEDs at this interval,
-// but computational overhead results in ~700 microseconds (0.7 msecs)
-// per LED update. The program clock advances and, for each cycle, determines
-// where we are in the waveform and updates the settings on the next LED. As
-// a consequence, different LEDs oscillate at different phase delays of the
-// waveform.
+// There is a minimum amount of time required to address an LED (about 234
+// microseconds over 400 kHz I2C). The routine attempts to update LEDs as
+// rapidly as possible (minLEDAddressTime = 150 microseconds) so that the
+// update rate is limited only by the I2C bus rather than computational
+// overhead (~319 microseconds per LED update). The program clock advances
+// and, for each cycle, determines where we are in the waveform and updates
+// the settings on the next LED. As a consequence, different LEDs oscillate
+// at different phase delays of the waveform.
 //
 // Timing is based upon calls to the micros() function, which returns the
 // microseconds elapsed since power on for the Arduino. On a 16 MHz Arduino
 // board (such as the Uno used in the CombiLED), this value has a resolution
 // of 4 microseconds. The value will overflow and restart at zero after
-// approximately 70 minutes. The consequence of this overflow will be a tiny
-// stutter in an ongoing modulation.
+// approximately 70 minutes. Unsigned subtraction is used for cycle tracking
+// so that rollover is handled cleanly.
 //
 // The basis of the clock value is the Internal RC Oscillator on the ATmega48A
 // microcontroller. The timing of the RC Oscillator is factory calibrated with
@@ -58,32 +69,34 @@
 //                      the particular instance (e.g.) of wishing to confirm via a
 //                      calibration measurement the effect of gamma correction.
 //  maxLevelVal         4095. This is the max of the 12-bit range.
-//  settingScale        65536. To save memory, many variables are uint16,
-//                      with an expected value of 0 - 65536. The variable is
-//                      divided by the setting scale to yield a float.
-//  minLEDAddressTime   Scalar, microseconds. We find that it takes 234 microsecs
-//                      to write a setting to one LED. We ensure that we don't
-//                      try to update settings faster than this, as it causes
-//                      collisions in the communication channel.
-//  settingsHigh, settingsLow 8x1 int matrix, all between 0 and settingScale. Each
-//                      value defines the high or low setting for each of the 8 LEDs.
-//                      The specified value is divided by 65536 to yield a floaat
-//                      between 0 and 1. This value is subject to gamma correction
-//                      prior to being passed to the LED.
-//  settingsDirect      8x1 int matrix, all between 0 and 65536. This stores the
-//                      settings values when in direct mode.
-//  background          8x1 int array of value 0-65536. Specifies the
+//  settingScale        65535. To save memory and execution time, many variables
+//                      are uint16, with an expected value of 0 - 65535.
+//  minLEDAddressTime   Scalar, microseconds. Set to 150 microsecs so updates
+//                      proceed as fast as the I2C bus allows (~234 microsecs
+//                      to write a setting to one LED). Increase if I2C bus
+//                      collisions are observed.
+//  settingsHigh, settingsLow 8x1 uint16 array, all between 0 and settingScale.
+//                      Each value defines the high or low setting for each of
+//                      the 8 LEDs. This value is subject to gamma correction
+//                      and 4-bit dithering prior to being passed to the LED.
+//  settingsDirect      8x1 uint16 array, all between 0 and settingScale. This
+//                      stores the settings values when in direct mode.
+//  background          8x1 uint16 array of values 0-65535. Specifies the
 //                      background level for each LED.
 //  bimodalModFlag      Boolean. If set to true, the modulation is bimodal around
 //                      a background. If set to false, the modulation is unimodal
 //                      against the background of the low settings.
 //  fmContrast          Float, between 0 and 1. Defines the contrast of the
-//                      modulation relative to its maximum.
-//  gammaParams         8x6 float matrix. Defines the parameters of a 5th order
-//                      polynomial (plus an offset) that define the conversion
-//                      of the desired intensity level to the corresponding
-//                      device level for each LED. These parameters are used to
-//                      create a gamma correction look-up table.
+//                      modulation relative to its maximum (mirrored in
+//                      fmContrastU16 for fast integer math).
+//  gammaParams         8x6 float matrix (received via GP). Defines the parameters
+//                      of a 5th order polynomial (plus an offset) that define
+//                      the conversion of the desired intensity level to the
+//                      corresponding device level for each LED. These parameters
+//                      are used to populate the gamma correction look-up table.
+//  ledOnThresh, ledOffThresh 8x1 uint16 arrays (0-65535, matching Direct Mode
+//                      LL echo values). Per-LED turn-on (from dark) and turn-off
+//                      (from light) driver hysteresis thresholds.
 //  fmWaveformIndex     Scalar. Defines the waveform profile to be used:
 //                        0 - no modulation (stay at background)
 //                        1 - sinusoid
@@ -93,30 +106,28 @@
 //                        5 - compound modulation
 //                        6 - white noise (frequency not relevant here)
 //  fmCycleDurMicroSecs Scalar. The duration in microseconds of the fm waveform.
-//  fmPhaseOffset       Float, 0-1. Used to shift the phase of the fm waveform.
+//  fmPhaseOffset       Float, 0-1. Used to shift the phase of the fm waveform
+//                      (mirrored in fmPhaseOffsetU16 for fast integer math).
 //  amWaveformIndex     Scalar. Defines the amplitude modulation profile:
 //                        0 - none
 //                        1 - sinusoid modulation
 //                        2 - square wave modulation
 //  amCycleDurMicroSecs Scalar. The duration in microseconds of the am waveform.
-//  amPhaseOffset       Float, 0-1. Used to shift the phase of the am waveform.
-//  blinkDurMicroSecs   Scalar. Duration of attention event in milliseconds.
+//  amPhaseOffset       Float, 0-1. Used to shift the phase of the am waveform
+//                      (mirrored in amPhaseOffsetU16 for fast integer math).
+//  blinkDurMicroSecs   Scalar. Duration of attention event in microseconds.
 //                      During run-mode, passing a "blink" command sets all LEDs
 //                      to zero for the blink duration. Default is 100 msecs.
-//  ledUpdateOrder      8x1 int array, of values 0-7. Defines the order in which
-//                      the LEDs are updated across the cycle. By default, the order
-//                      interleaves LEDs.
+//  ledUpdateOrder      8x1 uint8 array, of values 0-7. Defines the order in which
+//                      the LEDs are updated across the cycle. By default, the
+//                      order interleaves active LEDs.
+//  ditherError         8x1 uint8 array, of values 0-15. Holds the 4-bit
+//                      sigma-delta dithering remainder for each LED.
 //
-//
-//
+////////////////////////////////////////////////////////////////////////////////
 
 // package to write to the LEDs
 #include <Wire.h>
-
-// Define values needed for fixed point arithmetic
-#define FIXED_POINT_SHIFT 16
-#define FIXED_POINT_SCALE (1UL << FIXED_POINT_SHIFT)       // This is 65536
-#define FIXED_POINT_HALF (1UL << (FIXED_POINT_SHIFT - 1))  // This is 32768
 
 
 ////////////////////////// SIMULATE PRIZMATIX //////////////////////////////////
@@ -143,25 +154,33 @@ bool gammaCorrectInDirectMode = false;
 
 // Fixed hardware values
 const int maxLevelVal = 4095;       // maximum setting value for the LEDs (12 bit)
-const int minLEDAddressTime = 250;  // time required to set an LED (microsecs)
+const int minLEDAddressTime = 150;  // minimum time between LED updates (microsecs)
 
 // Fixed reality values
-const float pi = 3.1415927;
+const float pi = 3.1415927f;
 
-// Fixed value that scales various interger variables between 0 and 1 using
-// integer representations to save memory and execution time. We leave a little 
+// Fixed value that scales various integer variables between 0 and 1 using
+// integer representations to save memory and execution time. We leave a little
 // headroom to avoid getting stuck on overflow errors at max values
-const unsigned long settingScale = 65535;
+const unsigned long settingScale = 65535UL;
 
-// The resolution with which we will define various look-up tables
-const int nGammaLevels = 25;
-const int nFmModLevels = 100;
-const int nAmModLevels = 25;
-const int nRampModLevels = 25;
+// The resolution with which we will define various look-up tables.
+// Sizes are (2^N + 1) so that 16-bit phase/intensity lookups can use fast
+// bit-shifts rather than floating-point multiplication/division.
+// Note: nGammaLevels = 33 fits comfortably within Arduino Uno's 2 KB SRAM.
+// On boards with more SRAM, nGammaLevels can be raised to 65 with gammaShift = 10.
+const uint8_t nGammaLevels   = 33;   // 32 intervals  -> shift 11
+const uint8_t gammaShift     = 11;
+const uint8_t nFmModLevels   = 129;  // 128 intervals -> shift 9
+const uint8_t fmShift        = 9;
+const uint8_t nAmModLevels   = 17;   // 16 intervals  -> shift 12
+const uint8_t amShift        = 12;
+const uint8_t nRampModLevels = 17;   // 16 intervals  -> shift 12
+const uint8_t rampShift      = 12;
 
 // The number of parameters used to define the gamma polynomial function
 // (5th degree + 1)
-const int nGammaParams = 6;
+const uint8_t nGammaParams = 6;
 
 // Define the device states
 enum { CONFIG,
@@ -179,13 +198,37 @@ bool modulationState = false;       // When we are running, are we modulating?
 const uint8_t nLEDs = 8;  // the number of LEDs
 
 // A default setting, which is bimodal, 100% Light Flux. Uint16 precision
-uint16_t settingsLow[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+uint16_t settingsLow[nLEDs]  = { 0, 0, 0, 0, 0, 0, 0, 0 };
 uint16_t settingsHigh[nLEDs] = { 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535 };
-uint16_t background[nLEDs] = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
+uint16_t background[nLEDs]   = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
 bool bimodalModFlag = true;
 
 // The vector of settings used in direct mode
 uint16_t settingsDirect[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+// Per-LED hardware driver hysteresis thresholds on the 0..65535 setting scale
+// (matching the integer value echoed by Direct Mode "LL" with gamma off).
+// ledOnThresh:  minimum setting that turns an LED ON from darkness.
+// ledOffThresh: setting at which an illuminated LED turns OFF.
+// Update these default values using the LT command.
+uint16_t ledOnThresh[nLEDs]  = { 1139, 922, 1088, 986, 1370, 1050, 845, 1216 };
+uint16_t ledOffThresh[nLEDs] = {  899, 866, 1058, 970, 1059,  935, 771,  987 };
+
+// Pre-computed valid modulation domain bounds in u (0 = settingsLow, 65535 = settingsHigh).
+// Recomputed whenever settingsLow/High, bimodalModFlag, or gammaTable change.
+uint16_t uMinOff = 0;
+uint16_t uMinOn  = 0;
+uint16_t uMaxOff = 65535U;
+uint16_t uMaxOn  = 65535U;
+bool lowArmIsAllZero  = true;
+bool highArmIsAllZero = false;
+bool spectrumIsOff    = false;
+uint8_t activeLedMask  = 0xFF;  // Bitmask of LEDs with settingsHigh != settingsLow
+uint8_t needTurnOnMask = 0x00;  // Active LEDs awaiting >= uMinOn after a dark->light jump
+
+// 4-bit integer sigma-delta dithering error accumulator (0..15 per LED).
+// Carries the sub-LSB remainder from 16-bit gamma output to 12-bit DAC output.
+uint8_t ditherError[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
 // A frequency modulation look-up table.
 uint16_t fmModTable[nFmModLevels];
@@ -194,32 +237,34 @@ uint16_t fmModTable[nFmModLevels];
 // fm, am and ramp mod tables. The master flag (attemptToInterpolateWaveforms)
 // controls if we try to do any interpolation at all. If set to true, then,
 // for continuous modulations, the individual interpolation flags will be set
-// to true. Generally, we leave this set to false, as we have 100 discrete levels
-// to define frequency and amplitude modulations, which is plenty.
-bool attemptToInterpolateWaveforms = false;
+// to true. Enabled by default to eliminate discrete quantization steps during
+// slow modulations.
+bool attemptToInterpolateWaveforms = true;
 bool interpolateFmWaveform = false;
 bool interpolateAmWaveform = false;
 bool interpolateRampWaveform = false;
 
 // Adjust the overall contrast of the modulation between 0 and 1
-float fmContrast = 1;
+float fmContrast = 1.0f;
+uint16_t fmContrastU16 = 65535U;  // Fixed-point mirror of fmContrast for fast integer math
 
 // The ledUpdateOrder vector is regenerated whenever the settings or background
 // changes. The idea is to skip updating LEDs if their settings never change
 // from the background.
-int nActiveLEDs = nLEDs;
+uint8_t nActiveLEDs = nLEDs;
 uint8_t ledUpdateOrder[nLEDs] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 
-// A gamma table. uint16_t precision
+// A 33-column gamma table (uint16_t precision), PCHIP-interpolated from the
+// original 25-column calibration table.
 uint16_t gammaTable[nLEDs][nGammaLevels] = {
-  { 0, 2033, 4150, 6321, 8544, 10818, 13143, 15519, 17948, 20431, 22971, 25571, 28231, 30955, 33744, 36599, 39522, 42511, 45566, 48683, 51859, 55089, 58365, 61677, 65016 },
-  { 0, 1271, 2643, 4143, 5769, 7519, 9395, 11395, 13521, 15772, 18149, 20653, 23286, 26049, 28944, 31971, 35134, 38432, 41869, 45445, 49162, 53021, 57024, 61170, 65462 },
-  { 0, 1115, 2425, 3780, 5202, 6705, 8299, 9992, 11787, 13689, 15701, 17826, 20070, 22440, 24949, 27613, 30455, 33504, 36797, 40379, 44307, 48647, 53476, 58887, 64984 },
-  { 0, 905, 1964, 3158, 4494, 5976, 7603, 9371, 11277, 13314, 15478, 17764, 20172, 22703, 25363, 28164, 31123, 34266, 37625, 41243, 45173, 49478, 54233, 59529, 65468 },
-  { 0, 1195, 2677, 4429, 6396, 8531, 10800, 13174, 15634, 18165, 20759, 23414, 26130, 28911, 31762, 34691, 37706, 40812, 44017, 47324, 50732, 54239, 57834, 61505, 65230 },
-  { 0, 1866, 4219, 6477, 8687, 10882, 13083, 15302, 17546, 19812, 22099, 24401, 26716, 29045, 31391, 33769, 36200, 38718, 41371, 44222, 47352, 50861, 54873, 59534, 65018 },
-  { 0, 1384, 3290, 5244, 7267, 9369, 11554, 13817, 16152, 18546, 20988, 23466, 25972, 28501, 31057, 33649, 36299, 39038, 41914, 44987, 48337, 52062, 56281, 61137, 65535 },
-  { 0, 1864, 4357, 6942, 9593, 12288, 15009, 17742, 20481, 23218, 25951, 28680, 31408, 34136, 36871, 39616, 42378, 45160, 47967, 50801, 53663, 56552, 59462, 62388, 65317 },
+ { 0, 1023, 2292, 3668, 5134, 6677, 8285, 9951, 11666, 13427, 15228, 17070, 18950, 20868, 22827, 24827, 26870, 28959, 31095, 33281, 35517, 37805, 40143, 42532, 44968, 47448, 49965, 52512, 55080, 57656, 60225, 62771, 65535 },
+ { 0, 700, 1415, 2244, 3181, 4220, 5355, 6583, 7899, 9301, 10787, 12354, 14001, 15729, 17536, 19422, 21390, 23439, 25572, 27790, 30095, 32490, 34977, 37558, 40238, 43018, 45903, 48894, 51995, 55210, 58540, 61990, 65535 },
+ { 0, 908, 1881, 2909, 3989, 5121, 6301, 7531, 8808, 10134, 11508, 12934, 14412, 15945, 17538, 19194, 20919, 22717, 24597, 26566, 28632, 30804, 33094, 35512, 38071, 40784, 43667, 46734, 50003, 53492, 57220, 61207, 65535 },
+ { 0, 809, 1611, 2478, 3410, 4412, 5483, 6624, 7835, 9116, 10465, 11882, 13366, 14917, 16536, 18223, 19981, 21812, 23721, 25714, 27796, 29979, 32272, 34689, 37246, 39959, 42850, 45943, 49263, 52840, 56708, 60902, 65535 },
+ { 0, 1273, 2549, 3905, 5332, 6822, 8370, 9970, 11618, 13311, 15047, 16824, 18641, 20498, 22396, 24334, 26315, 28340, 30411, 32529, 34697, 36918, 39192, 41523, 43911, 46360, 48870, 51442, 54078, 56776, 59536, 62358, 65535 },
+ { 0, 1841, 3707, 5546, 7356, 9136, 10889, 12615, 14317, 16001, 17669, 19329, 20985, 22645, 24315, 26002, 27714, 29460, 31245, 33078, 34967, 36919, 38940, 41036, 43215, 45481, 47838, 50291, 52842, 55493, 58244, 61096, 65535 },
+ { 0, 712, 1665, 2851, 4222, 5739, 7366, 9074, 10839, 12643, 14472, 16316, 18168, 20026, 21891, 23765, 25655, 27568, 29513, 31500, 33541, 35647, 37830, 40102, 42473, 44953, 47550, 50272, 53121, 56101, 59210, 62444, 65535 },
+ { 0, 1498, 3597, 5657, 7692, 9711, 11720, 13726, 15732, 17739, 19747, 21756, 23765, 25770, 27769, 29761, 31741, 33710, 35665, 37607, 39536, 41455, 43369, 45284, 47209, 49155, 51136, 53170, 55277, 57481, 59811, 62298, 65535 },
 };
 
 // The index that defines the form of any amplitude modulation
@@ -235,47 +280,209 @@ uint8_t rampWaveformIndex = 0;  // Default to no ramp modulation
 // The ramp look-up table. Uint16 precision
 uint16_t rampModTable[nRampModLevels];
 
-// Variables the define compound modulations. Support is provided for a compound
+// Variables that define compound modulations. Support is provided for a compound
 // modulation composed of up to 5 sinusoids. For each sinusoid, we specify the
 // harmonic index relative to the fundamental FM modulation frequency (0 for no
 // modulation), the relative amplitude of that harmonic component, and the
 // relative phase (in radians). Finally, we need to know the min and max values
 // across a full cycle of a given compound waveform. The compoundRange
 // variable holds the result. See the function "updateCompoundRange" for details.
-float compoundHarmonics[5] = { 1, 2, 4, 0, 0 };         // Harmonics to include
-float compoundAmps[5] = { 0.5, 1, 1, 0, 0 };            // Relative amplitudes
-float compoundPhases[5] = { 0, 0.7854, 4.3633, 0, 0 };  // Phase delay in radians
-float compoundRange[2] = { 0, 1 };
+float compoundHarmonics[5] = { 1, 2, 4, 0, 0 };              // Harmonics to include
+float compoundAmps[5]      = { 0.5f, 1.0f, 1.0f, 0.0f, 0.0f };  // Relative amplitudes
+float compoundPhases[5]    = { 0.0f, 0.7854f, 4.3633f, 0.0f, 0.0f };  // Phase delay in radians
+float compoundRange[2]     = { 0.0f, 1.0f };
 
 // Adjustment to the timing of the internal clock, used to correct for small
 // factory miscalibrations of the oscillator. Values greater than 1 indicate
 // that the arduino internal clock is faster than an external standard clock.
 // All "dur" variables (mod, fmCycle, amCycle, ramp, blink) are multiplied by
 // this factor to correct the achieved timing.
-float clockAdjustFactor = 1;
+float clockAdjustFactor = 1.0f;
 
 // Timing variables
-uint8_t fmWaveformIndex = 1;                           // Default to sinusoid
-unsigned long fmCycleDurMicroSecs = round(1e6 / 3);    // 3 Hz
-unsigned long amCycleDurMicroSecs = round(1e6 / 0.1);  // 0.1 Hz
-unsigned long modDurMicroSecs = 0;                     // Set to zero for continuous
-unsigned long blinkDurMicroSecs = round(1e6 * 0.1);    // Blink event duration in microsecs
-unsigned long rampDurMicroSecs = round(1e6 * 0.5);     // Duration of a ramp modulation at
-                                                       // the mod onset and offset in micro
-unsigned long startDelayMicroSecs = 0;                 // A delay after "GO" before mod start
-unsigned long modulationStartTime = micros();          // Initialize these with the clock
-unsigned long lastLEDUpdateTime = micros();            // Initialize these with the clock
-uint8_t ledCycleIdx = 0;                               // Counter across LED updates
-float fmPhaseOffset = 0;                               // 0-1; shifts the waveform phase
-float amPhaseOffset = 0;                               // 0-1; shifts the waveform phase
-unsigned long updateCount = 0;                         // Cycles elapsed since mod start
+uint8_t fmWaveformIndex = 1;                             // Default to sinusoid
+unsigned long fmCycleDurMicroSecs = round(1e6 / 3.0);    // 3 Hz
+unsigned long amCycleDurMicroSecs = round(1e6 / 0.1);    // 0.1 Hz
+unsigned long modDurMicroSecs = 0;                       // Set to zero for continuous
+unsigned long blinkDurMicroSecs = round(1e6 * 0.1);      // Blink event duration in microsecs
+unsigned long rampDurMicroSecs = round(1e6 * 0.5);       // Duration of a ramp modulation at
+                                                         // the mod onset and offset in microsecs
+unsigned long startDelayMicroSecs = 0;                   // A delay after "GO" before mod start
+unsigned long modulationStartTime = 0;                   // Initialized in setup() / on GO
+unsigned long fmCycleStartTime = 0;                      // Incremental FM cycle start timestamp
+unsigned long amCycleStartTime = 0;                      // Incremental AM cycle start timestamp
+unsigned long lastLEDUpdateTime = 0;                     // Timestamp of last LED update
+uint8_t ledCycleIdx = 0;                                 // Counter across LED updates
+float fmPhaseOffset = 0.0f;                              // 0-1; shifts the waveform phase
+float amPhaseOffset = 0.0f;                              // 0-1; shifts the waveform phase
+uint16_t fmPhaseOffsetU16 = 0;                           // 0-65535 fixed-point mirror of fmPhaseOffset
+uint16_t amPhaseOffsetU16 = 0;                           // 0-65535 fixed-point mirror of amPhaseOffset
+unsigned long updateCount = 0;                           // Cycles elapsed since mod start
 
 // Pre-computed variables
 // These are pre-computed to speed execution within the primary loop
-float recip_fmCycleDurMicroSecs = 1 / float(fmCycleDurMicroSecs);
-float recip_amCycleDurMicroSecs = 1 / float(amCycleDurMicroSecs);
-float recip_rampDurMicroSecs = 1 / float(rampDurMicroSecs);
-float recip_settingScale = 1 / float(settingScale);
+// Fixed-point FM phase scaling: fmPhase = (((dt >> fmPhaseShift) * fmPhaseScaleFP) >> 16)
+uint32_t fmPhaseScaleFP = 0;
+uint8_t fmPhaseShift = 0;
+float amPhaseScale = 65536.0f / float(amCycleDurMicroSecs);
+float rampPhaseScale = 65535.0f / float(rampDurMicroSecs);
+float recip_settingScale = 1.0f / float(settingScale);
+
+// Pure-integer power-of-2 LUT lookup with optional linear interpolation.
+// Uses int32_t intermediates to prevent 16-bit signed overflow above 32767.
+inline uint16_t interpLUT(const uint16_t* table, uint16_t x, uint8_t shift, bool interpolate) {
+  if (x == 65535U) {
+    return table[1U << (16 - shift)];
+  }
+  uint8_t idx = x >> shift;
+  uint16_t mask = (1U << shift) - 1U;
+  uint16_t frac = x & mask;
+  if (!interpolate) {
+    uint16_t half = 1U << (shift - 1);
+    return table[(frac >= half) ? (idx + 1) : idx];
+  }
+  int32_t v1 = table[idx];
+  int32_t v2 = table[idx + 1];
+  return (uint16_t)(v1 + (((v2 - v1) * (int32_t)frac) >> shift));
+}
+
+// Compute linear 16-bit target intensity for one LED at modulation coordinate u (0..65535)
+inline uint16_t calcTargetForLED(uint8_t ledIndex, uint16_t u) {
+  if (u == 0U) return settingsLow[ledIndex];
+  if (u == 65535U) return settingsHigh[ledIndex];
+  int32_t delta = (int32_t)settingsHigh[ledIndex] - (int32_t)settingsLow[ledIndex];
+  if (delta >= 0) {
+    return settingsLow[ledIndex] + (uint16_t)(((uint32_t)delta * u) >> 16);
+  } else {
+    return settingsLow[ledIndex] - (uint16_t)(((uint32_t)(-delta) * u) >> 16);
+  }
+}
+
+// Reset the 4-bit dithering error accumulators to zero
+void resetDither() {
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
+    ditherError[ii] = 0;
+  }
+}
+
+// Recompute pre-scaled phase multipliers whenever duration variables change
+void updatePhaseScales() {
+  if (fmCycleDurMicroSecs > 0) {
+    fmPhaseShift = 0;
+    while ((fmCycleDurMicroSecs >> fmPhaseShift) > 65535UL) {
+      fmPhaseShift++;
+    }
+    fmPhaseScaleFP = (uint32_t)((4294967295ULL << fmPhaseShift) / fmCycleDurMicroSecs);
+  } else {
+    fmPhaseShift = 0;
+    fmPhaseScaleFP = 0;
+  }
+  amPhaseScale   = (amCycleDurMicroSecs > 0) ? (65536.0f / float(amCycleDurMicroSecs)) : 0.0f;
+  rampPhaseScale = (rampDurMicroSecs > 0)    ? (65535.0f / float(rampDurMicroSecs))    : 0.0f;
+}
+
+// Pre-compute the valid domain of modulation coordinate u (0..65535) so that no
+// participating LED ever enters its deadband/hysteresis zone while others are on.
+// Adds 1 DAC step margin to off-thresholds and rounds up on-thresholds to the next
+// full 12-bit DAC step plus a (+256) turn-on margin so 4-bit dithering
+// never dips into the deadband and all LEDs ignite cleanly together.
+void updateValidDomain() {
+  const uint16_t onTurnOnMargin = 256U;  // 8 DAC steps (16-bit scale) above turn-on
+
+  lowArmIsAllZero  = true;
+  highArmIsAllZero = true;
+  uMinOff = 0U;
+  uMinOn  = 0U;
+  uMaxOff = 65535U;
+  uMaxOn  = 65535U;
+
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
+    if (settingsLow[ii]  > 0U) lowArmIsAllZero  = false;
+    if (settingsHigh[ii] > 0U) highArmIsAllZero = false;
+
+    // Pinned LEDs (including permanently-off LEDs) do not constrain u
+    if (settingsLow[ii] == settingsHigh[ii]) continue;
+
+    uint16_t onSafe  = ((ledOnThresh[ii] + 15U) & 0xFFF0U) + onTurnOnMargin;
+    uint16_t offSafe = ((ledOffThresh[ii] >> 4) + 1U) << 4;
+    if (onSafe  > 65520U) onSafe  = 65520U;
+    if (offSafe > 65520U) offSafe = 65520U;
+
+    if (settingsHigh[ii] > settingsLow[ii]) {
+      // LED increases with u -> constrains lower bounds (uMinOff, uMinOn)
+      uint16_t thresholds[2] = { offSafe, onSafe };
+      for (uint8_t t = 0; t < 2; t++) {
+        uint16_t thresh = thresholds[t];
+        uint16_t uReq;
+        if (interpLUT(gammaTable[ii], settingsLow[ii], gammaShift, true) >= thresh) {
+          uReq = 0U;
+        } else if (interpLUT(gammaTable[ii], settingsHigh[ii], gammaShift, true) < thresh) {
+          uReq = 65535U;
+        } else {
+          uint32_t lo = 0UL;
+          uint32_t hi = 65535UL;
+          while (lo < hi) {
+            uint16_t mid = (uint16_t)((lo + hi) >> 1);
+            uint16_t g = interpLUT(gammaTable[ii], calcTargetForLED(ii, mid), gammaShift, true);
+            if (g >= thresh) {
+              hi = mid;
+            } else {
+              lo = mid + 1UL;
+            }
+          }
+          uReq = (uint16_t)lo;
+        }
+        if (t == 0) {
+          if (uReq > uMinOff) uMinOff = uReq;
+        } else {
+          if (uReq > uMinOn) uMinOn = uReq;
+        }
+      }
+    } else {
+      // LED decreases with u (opponent arm) -> constrains upper bounds (uMaxOff, uMaxOn)
+      uint16_t thresholds[2] = { offSafe, onSafe };
+      for (uint8_t t = 0; t < 2; t++) {
+        uint16_t thresh = thresholds[t];
+        uint16_t uReq;
+        if (interpLUT(gammaTable[ii], settingsHigh[ii], gammaShift, true) >= thresh) {
+          uReq = 65535U;
+        } else if (interpLUT(gammaTable[ii], settingsLow[ii], gammaShift, true) < thresh) {
+          uReq = 0U;
+        } else {
+          uint32_t lo = 0UL;
+          uint32_t hi = 65535UL;
+          while (lo < hi) {
+            uint16_t mid = (uint16_t)((lo + hi + 1UL) >> 1);
+            uint16_t g = interpLUT(gammaTable[ii], calcTargetForLED(ii, mid), gammaShift, true);
+            if (g >= thresh) {
+              lo = mid;
+            } else {
+              hi = mid - 1UL;
+            }
+          }
+          uReq = (uint16_t)lo;
+        }
+        if (t == 0) {
+          if (uReq < uMaxOff) uMaxOff = uReq;
+        } else {
+          if (uReq < uMaxOn) uMaxOn = uReq;
+        }
+      }
+    }
+  }
+
+  // Guard against impossible opponent configurations where valid intervals do not overlap
+  if (uMinOff > uMaxOff) {
+    uint16_t mid = (uint16_t)(((uint32_t)uMinOff + (uint32_t)uMaxOff) >> 1);
+    uMinOff = mid;
+    uMaxOff = mid;
+  }
+  if (uMinOn > uMaxOn) {
+    uint16_t mid = (uint16_t)(((uint32_t)uMinOn + (uint32_t)uMaxOn) >> 1);
+    uMinOn = mid;
+    uMaxOn = mid;
+  }
+}
 
 // setup
 void setup() {
@@ -284,7 +491,7 @@ void setup() {
   // Modify the settings and background if we are simulating
   if (simulatePrizmatix) {
     background[0] = 0;
-    for (int ii = 1; ii < nLEDs; ii++) {
+    for (uint8_t ii = 1; ii < nLEDs; ii++) {
       settingsHigh[ii] = 0;
       settingsLow[ii] = 0;
       background[ii] = 0;
@@ -299,10 +506,14 @@ void setup() {
     Wire.begin();
     Wire.setClock(400000);
   }
+  // Initialize the serial input buffer
+  clearInputString();
   // Calculate the background settings
   updateBackgroundSettings();
   // Check which LEDs are "active"
   identifyActiveLEDs();
+  // Compute valid modulation domain bounds for hysteresis protection
+  updateValidDomain();
   // Populate the ramp modulation table
   updateRampModTable();
   // Populate the amplitude modulation table
@@ -316,7 +527,12 @@ void setup() {
   updateFmModTable();
   // Update the "dur" variables to account for a
   // clockAdjustFactor that is different from 1
-  updateDurVariables(1.0, clockAdjustFactor);
+  updateDurVariables(1.0f, clockAdjustFactor);
+  // Initialize timing variables with the clock
+  modulationStartTime = micros();
+  fmCycleStartTime = modulationStartTime;
+  amCycleStartTime = modulationStartTime;
+  lastLEDUpdateTime = modulationStartTime;
   // Show the console menu
   showModeMenu();
 }
@@ -340,39 +556,49 @@ void loop() {
     // Get the current time, and the time elapsed since modulation start
     unsigned long currentTime = micros();
     unsigned long elapsedTime = currentTime - modulationStartTime;
-    if ((currentTime - lastLEDUpdateTime) > minLEDAddressTime) {
+    if ((currentTime - lastLEDUpdateTime) >= (unsigned long)minLEDAddressTime) {
       // Collect diagnostic timing information
       updateCount++;
-      // Determine where we are in the fm cycle
-      unsigned long fmCycleTime = (elapsedTime % fmCycleDurMicroSecs);
-      float fmCyclePhase = float(fmCycleTime) * recip_fmCycleDurMicroSecs;
+      // Determine where we are in the fm cycle using incremental timestamps
+      // (avoids slow 32-bit modulo division on AVR)
+      while ((currentTime - fmCycleStartTime) >= fmCycleDurMicroSecs) {
+        fmCycleStartTime += fmCycleDurMicroSecs;
+      }
+      uint32_t fmDt = (currentTime - fmCycleStartTime) >> fmPhaseShift;
+      uint16_t fmPhase = (uint16_t)((fmDt * fmPhaseScaleFP) >> 16);
       // Determine where we are in the am cycle if we have a non-zero amWaveformIndex
-      float amCyclePhase = 0;
+      uint16_t amPhase = 0;
       if (amWaveformIndex > 0) {
-        unsigned long amCycleTime = (elapsedTime % amCycleDurMicroSecs);
-        amCyclePhase = float(amCycleTime) * recip_amCycleDurMicroSecs;
+        while ((currentTime - amCycleStartTime) >= amCycleDurMicroSecs) {
+          amCycleStartTime += amCycleDurMicroSecs;
+        }
+        amPhase = (uint16_t)(float(currentTime - amCycleStartTime) * amPhaseScale);
       }
       // Determine where we are in the ramp cycle if we have a non-zero rampWaveformIndex,
-      // and a non-zero modDurMicroSecs. Default to a phase value of 1, indicating that the
-      // ramp has been fully implemented
-      float rampCyclePhase = 1;
+      // and a non-zero modDurMicroSecs. Default to a phase value of 65535, indicating that
+      // the ramp has been fully implemented
+      uint16_t rampPhase = 65535U;
       if ((rampWaveformIndex > 0) && (modDurMicroSecs > 0)) {
         // Check if we are within rampDurMicroSecs of the modulation start
         if (elapsedTime < rampDurMicroSecs) {
-          rampCyclePhase = 1 - float(rampDurMicroSecs - elapsedTime) * recip_rampDurMicroSecs;
+          rampPhase = (uint16_t)(float(elapsedTime) * rampPhaseScale);
         }
         // Check if we are within rampDurMicroSecs of the modulation end
-        if ((modDurMicroSecs - elapsedTime) < rampDurMicroSecs) {
-          rampCyclePhase = float(modDurMicroSecs - elapsedTime) * recip_rampDurMicroSecs;
+        else if ((modDurMicroSecs > elapsedTime) && ((modDurMicroSecs - elapsedTime) < rampDurMicroSecs)) {
+          rampPhase = (uint16_t)(float(modDurMicroSecs - elapsedTime) * rampPhaseScale);
         }
       }
       // Update the lastTime
       lastLEDUpdateTime = currentTime;
-      // Update the next LED
-      updateLED(fmCyclePhase, amCyclePhase, rampCyclePhase, ledUpdateOrder[ledCycleIdx]);
-      // Advance the ledCycleIdx
-      ledCycleIdx++;
-      ledCycleIdx = ledCycleIdx % nActiveLEDs;
+      // Update the next active LED
+      if (nActiveLEDs > 0) {
+        updateLED(fmPhase, amPhase, rampPhase, ledUpdateOrder[ledCycleIdx]);
+        // Advance the ledCycleIdx
+        ledCycleIdx++;
+        if (ledCycleIdx >= nActiveLEDs) {
+          ledCycleIdx = 0;
+        }
+      }
     }
     // Check if we have exceeded the modulation duration
     if (modDurMicroSecs > 0) {
@@ -385,17 +611,17 @@ void loop() {
 }
 
 // Had to comment out the menu details as these serial entries
-// eat up dynamic memory space.
+// eat up dynamic memory space. Strings are stored in Flash via F().
 void showModeMenu() {
   switch (deviceState) {
     case CONFIG:
-      Serial.println("CM");
+      Serial.println(F("CM"));
       break;
     case DIRECT:
-      Serial.println("DM");
+      Serial.println(F("DM"));
       break;
     case RUN:
-      Serial.println("RM");
+      Serial.println(F("RM"));
       break;
   }
 }
@@ -405,121 +631,133 @@ void getConfig() {
   waitForNewString();
   if (strncmp(inputString, "WF", 2) == 0) {
     // fmWaveformIndex controls the FM modulation form
-    Serial.println("WF:");
+    Serial.println(F("WF:"));
     clearInputString();
     waitForNewString();
     fmWaveformIndex = atoi(inputString);
-    if (fmWaveformIndex == 0) Serial.println("none");
-    if (fmWaveformIndex == 1) Serial.println("sin");
-    if (fmWaveformIndex == 2) Serial.println("square");
-    if (fmWaveformIndex == 3) Serial.println("sawon");
-    if (fmWaveformIndex == 4) Serial.println("sawoff");
+    if (fmWaveformIndex == 0) Serial.println(F("none"));
+    if (fmWaveformIndex == 1) Serial.println(F("sin"));
+    if (fmWaveformIndex == 2) Serial.println(F("square"));
+    if (fmWaveformIndex == 3) Serial.println(F("sawon"));
+    if (fmWaveformIndex == 4) Serial.println(F("sawoff"));
     if (fmWaveformIndex == 5) {
-      Serial.println("compound");
+      Serial.println(F("compound"));
       updateCompoundRange();
     }
-    if (fmWaveformIndex == 6) Serial.println("whitenoise");
+    if (fmWaveformIndex == 6) Serial.println(F("whitenoise"));
     updateFmModTable();
   }
   if (strncmp(inputString, "FQ", 2) == 0) {
     // Carrier modulation frequency (float Hz)
-    Serial.println("FQ:");
+    Serial.println(F("FQ:"));
     clearInputString();
     waitForNewString();
-    fmCycleDurMicroSecs = round(clockAdjustFactor * 1e6 / atof(inputString));
-    recip_fmCycleDurMicroSecs = 1 / float(fmCycleDurMicroSecs);
-    Serial.println(atof(inputString));
+    float freq = atof(inputString);
+    if (freq > 0.0f) {
+      fmCycleDurMicroSecs = round(clockAdjustFactor * 1e6 / freq);
+      updatePhaseScales();
+    }
+    Serial.println(freq);
   }
   if (strncmp(inputString, "MD", 2) == 0) {
     // Modulation duration (float seconds)
     // Set to zero to have the modulation
     // continue until stopped
-    Serial.println("MD:");
+    Serial.println(F("MD:"));
     clearInputString();
     waitForNewString();
-    modDurMicroSecs = round(clockAdjustFactor * 1e6 * atof(inputString));
-    Serial.println(atof(inputString));
+    float dur = atof(inputString);
+    modDurMicroSecs = round(clockAdjustFactor * 1e6 * dur);
+    Serial.println(dur);
   }
   if (strncmp(inputString, "CN", 2) == 0) {
     // fmContrast (0-1 float)
-    Serial.println("CN:");
+    Serial.println(F("CN:"));
     clearInputString();
     waitForNewString();
-    fmContrast = atof(inputString);
+    fmContrast = constrain(atof(inputString), 0.0f, 1.0f);
+    fmContrastU16 = (uint16_t)round(fmContrast * 65535.0f);
     Serial.println(fmContrast);
   }
   if (strncmp(inputString, "PH", 2) == 0) {
     // fmPhaseOffset. Takes a 0-2pi float and
     // converts it to the 0-1 domain
-    Serial.println("PH:");
+    Serial.println(F("PH:"));
     clearInputString();
     waitForNewString();
-    fmPhaseOffset = atof(inputString) / (2 * pi);
+    fmPhaseOffset = phaseWrap(atof(inputString) / (2.0f * pi));
+    fmPhaseOffsetU16 = (uint16_t)((unsigned long)round(fmPhaseOffset * 65536.0f) & 0xFFFFUL);
     Serial.println(fmPhaseOffset);
   }
   if (strncmp(inputString, "RI", 2) == 0) {
     // Ramp modulation index
-    Serial.println("RI:");
+    Serial.println(F("RI:"));
     clearInputString();
     waitForNewString();
     rampWaveformIndex = atoi(inputString);
-    if (rampWaveformIndex == 0) Serial.println("none");
-    if (rampWaveformIndex == 1) Serial.println("linear");
-    if (rampWaveformIndex == 2) Serial.println("half-cosine");
+    if (rampWaveformIndex == 0) Serial.println(F("none"));
+    if (rampWaveformIndex == 1) Serial.println(F("linear"));
+    if (rampWaveformIndex == 2) Serial.println(F("half-cosine"));
     updateRampModTable();
   }
   if (strncmp(inputString, "RD", 2) == 0) {
     // Ramp duration (float seconds)
-    Serial.println("RD:");
+    Serial.println(F("RD:"));
     clearInputString();
     waitForNewString();
-    rampDurMicroSecs = round(clockAdjustFactor * 1e6 * atof(inputString));
-    recip_rampDurMicroSecs = 1 / float(rampDurMicroSecs);
-    Serial.println(atof(inputString));
+    float dur = atof(inputString);
+    rampDurMicroSecs = round(clockAdjustFactor * 1e6 * dur);
+    updatePhaseScales();
+    Serial.println(dur);
   }
   if (strncmp(inputString, "SD", 2) == 0) {
     // Start delay (float seconds)
-    Serial.println("SD:");
+    Serial.println(F("SD:"));
     clearInputString();
     waitForNewString();
-    startDelayMicroSecs = round(clockAdjustFactor * 1e6 * atof(inputString));
-    Serial.println(atof(inputString));
+    float dur = atof(inputString);
+    startDelayMicroSecs = round(clockAdjustFactor * 1e6 * dur);
+    Serial.println(dur);
   }
   if (strncmp(inputString, "AM", 2) == 0) {
     // Amplitude modulation index
-    Serial.println("AM:");
+    Serial.println(F("AM:"));
     clearInputString();
     waitForNewString();
     amWaveformIndex = atoi(inputString);
-    if (amWaveformIndex == 0) Serial.println("none");
-    if (amWaveformIndex == 1) Serial.println("sin");
-    if (amWaveformIndex == 2) Serial.println("square");
+    if (amWaveformIndex == 0) Serial.println(F("none"));
+    if (amWaveformIndex == 1) Serial.println(F("sin"));
+    if (amWaveformIndex == 2) Serial.println(F("square"));
     updateAmModTable();
   }
   if (strncmp(inputString, "AF", 2) == 0) {
     // Amplitude modulation frequency
-    Serial.println("AF:");
+    Serial.println(F("AF:"));
     clearInputString();
     waitForNewString();
-    amCycleDurMicroSecs = round(clockAdjustFactor * 1e6 / atof(inputString));
-    recip_amCycleDurMicroSecs = 1 / float(amCycleDurMicroSecs);
-    Serial.println(atof(inputString));
+    float freq = atof(inputString);
+    if (freq > 0.0f) {
+      amCycleDurMicroSecs = round(clockAdjustFactor * 1e6 / freq);
+      updatePhaseScales();
+    }
+    Serial.println(freq);
     updateAmModTable();
   }
   if (strncmp(inputString, "AH", 2) == 0) {
     // amPhaseOffset. Takes a 0-2pi float and
     // converts it to the 0-1 domain
-    Serial.println("AH:");
+    Serial.println(F("AH:"));
     clearInputString();
     waitForNewString();
-    amPhaseOffset = atof(inputString) / (2 * pi);
+    amPhaseOffset = phaseWrap(atof(inputString) / (2.0f * pi));
+    amPhaseOffsetU16 = (uint16_t)((unsigned long)round(amPhaseOffset * 65536.0f) & 0xFFFFUL);
     Serial.println(amPhaseOffset);
   }
   if (strncmp(inputString, "CH", 2) == 0) {
     // Compound modulation, 5 harmonic indices
-    Serial.println("CH:");
+    Serial.println(F("CH:"));
     clearInputString();
-    for (int ii = 0; ii < 5; ii++) {
+    for (uint8_t ii = 0; ii < 5; ii++) {
       waitForNewString();
       float newVal = atof(inputString);
       compoundHarmonics[ii] = newVal;
@@ -531,9 +769,9 @@ void getConfig() {
   }
   if (strncmp(inputString, "CA", 2) == 0) {
     // Compound modulation, 5 harmonic amplitudes
-    Serial.println("CA:");
+    Serial.println(F("CA:"));
     clearInputString();
-    for (int ii = 0; ii < 5; ii++) {
+    for (uint8_t ii = 0; ii < 5; ii++) {
       waitForNewString();
       float newVal = atof(inputString);
       compoundAmps[ii] = newVal;
@@ -545,9 +783,9 @@ void getConfig() {
   }
   if (strncmp(inputString, "CP", 2) == 0) {
     // Compound modulation, 5 harmonic phases
-    Serial.println("CP:");
+    Serial.println(F("CP:"));
     clearInputString();
-    for (int ii = 0; ii < 5; ii++) {
+    for (uint8_t ii = 0; ii < 5; ii++) {
       waitForNewString();
       float newVal = atof(inputString);
       compoundPhases[ii] = newVal;
@@ -559,11 +797,11 @@ void getConfig() {
   }
   if (strncmp(inputString, "LU", 2) == 0) {
     // LED Update Order
-    Serial.println("LP:");
+    Serial.println(F("LP:"));
     clearInputString();
-    for (int ii = 0; ii < nLEDs; ii++) {
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
       waitForNewString();
-      float newVal = atoi(inputString);
+      uint8_t newVal = atoi(inputString);
       ledUpdateOrder[ii] = newVal;
       Serial.println(newVal);
       clearInputString();
@@ -573,60 +811,86 @@ void getConfig() {
     // Matrix of settings as float vals, first
     // settingsLow, then settingsHigh. These
     // are then converted to uint16 format
-    Serial.println("ST:");
+    Serial.println(F("ST:"));
     clearInputString();
-    float tempFloatLevel = 0;
-    for (int ii = 0; ii < nLEDs; ii++) {
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
       waitForNewString();
-      tempFloatLevel = atof(inputString);
-      settingsLow[ii] = floor(tempFloatLevel * settingScale);
+      float tempFloatLevel = constrain(atof(inputString), 0.0f, 1.0f);
+      settingsLow[ii] = (uint16_t)round(tempFloatLevel * settingScale);
       Serial.println(settingsLow[ii]);
       clearInputString();
     }
-    for (int ii = 0; ii < nLEDs; ii++) {
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
       waitForNewString();
-      tempFloatLevel = atof(inputString);
-      settingsHigh[ii] = floor(tempFloatLevel * settingScale);
+      float tempFloatLevel = constrain(atof(inputString), 0.0f, 1.0f);
+      settingsHigh[ii] = (uint16_t)round(tempFloatLevel * settingScale);
       Serial.println(settingsHigh[ii]);
       clearInputString();
     }
     updateBackgroundSettings();
     identifyActiveLEDs();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "GP", 2) == 0) {
-    Serial.println("GP:");
+    Serial.println(F("GP:"));
     clearInputString();
     updateGammaTable();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "UM", 2) == 0) {
     // Uni-modal modulation state
-    Serial.println("UM");
+    Serial.println(F("UM"));
     clearInputString();
     bimodalModFlag = false;
-    Serial.println("unimodal mod");
+    Serial.println(F("unimodal mod"));
     updateBackgroundSettings();
     identifyActiveLEDs();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "BM", 2) == 0) {
     // Bi-modal modulation state
-    Serial.println("BM");
+    Serial.println(F("BM"));
     clearInputString();
     bimodalModFlag = true;
-    Serial.println("bimodal mod");
+    Serial.println(F("bimodal mod"));
     updateBackgroundSettings();
     identifyActiveLEDs();
+    updateValidDomain();
     setToBackground();
   }
   if (strncmp(inputString, "BD", 2) == 0) {
-    // Blink duration (int msecs)
-    Serial.println("BD:");
+    // Blink duration (float seconds)
+    Serial.println(F("BD:"));
     clearInputString();
     waitForNewString();
-    blinkDurMicroSecs = round(clockAdjustFactor * 1e6 * atof(inputString));
-    Serial.println(atof(inputString));
+    float dur = atof(inputString);
+    blinkDurMicroSecs = round(clockAdjustFactor * 1e6 * dur);
+    Serial.println(dur);
+  }
+  if (strncmp(inputString, "LT", 2) == 0) {
+    // Per-LED hysteresis thresholds (0..65535 integer scale),
+    // first ledOnThresh, then ledOffThresh.
+    Serial.println(F("LT:"));
+    clearInputString();
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
+      waitForNewString();
+      long tempVal = constrain(atol(inputString), 0L, (long)settingScale);
+      ledOnThresh[ii] = (uint16_t)tempVal;
+      Serial.println(ledOnThresh[ii]);
+      clearInputString();
+    }
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
+      waitForNewString();
+      long tempVal = constrain(atol(inputString), 0L, (long)settingScale);
+      ledOffThresh[ii] = (uint16_t)tempVal;
+      Serial.println(ledOffThresh[ii]);
+      clearInputString();
+    }
+    updateValidDomain();
+    setToBackground();
   }
   if (strncmp(inputString, "CT", 2) == 0) {
     // Return arduino clock time in microseconds
@@ -635,7 +899,7 @@ void getConfig() {
   }
   if (strncmp(inputString, "CF", 2) == 0) {
     // Pass a clock adjust factor
-    Serial.println("CF:");
+    Serial.println(F("CF:"));
     clearInputString();
     waitForNewString();
     float newClockAdjustFactor = atof(inputString);
@@ -668,14 +932,13 @@ void getDirect() {
   // The primary Direct mode activity: send a
   // vector of settings for the LEDs.
   if (strncmp(inputString, "LL", 2) == 0) {
-    Serial.println("LL:");
+    Serial.println(F("LL:"));
     clearInputString();
-    float tempFloatLevel = 0;
-    for (int ii = 0; ii < nLEDs; ii++) {
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
       waitForNewString();
-      tempFloatLevel = atof(inputString);
+      float tempFloatLevel = constrain(atof(inputString), 0.0f, 1.0f);
       clearInputString();
-      settingsDirect[ii] = floor(tempFloatLevel * settingScale);
+      settingsDirect[ii] = (uint16_t)round(tempFloatLevel * settingScale);
       Serial.println(settingsDirect[ii]);
     }
     setToDirectSettings();
@@ -683,18 +946,18 @@ void getDirect() {
   if (strncmp(inputString, "GT", 2) == 0) {
     clearInputString();
     gammaCorrectInDirectMode = true;
-    Serial.println("DMgamma=1");
+    Serial.println(F("DMgamma=1"));
     setToDirectSettings();
   }
   if (strncmp(inputString, "GF", 2) == 0) {
     clearInputString();
     gammaCorrectInDirectMode = false;
-    Serial.println("DMgamma=0");
+    Serial.println(F("DMgamma=0"));
     setToDirectSettings();
   }
   if (strncmp(inputString, "DK", 2) == 0) {
     setToOff();
-    Serial.println("Lights off");
+    Serial.println(F("Lights off"));
     modulationState = false;
   }
   if (strncmp(inputString, "RM", 2) == 0) {
@@ -718,49 +981,58 @@ void getRun() {
   if (stringComplete) {
     stringComplete = false;
     if (strncmp(inputString, "GO", 2) == 0) {
-      Serial.println("Start modulation");
+      Serial.println(F("Start modulation"));
       if (startDelayMicroSecs > 0) {
         unsigned long delayStartTime = micros();
-        while (micros() < (delayStartTime+startDelayMicroSecs)) {}
+        while ((micros() - delayStartTime) < startDelayMicroSecs) {}
       }
+      resetDither();
+      ledCycleIdx = 0;
       modulationState = true;
-      lastLEDUpdateTime = micros();
       modulationStartTime = micros();
+      fmCycleStartTime = modulationStartTime;
+      amCycleStartTime = modulationStartTime;
+      lastLEDUpdateTime = modulationStartTime - minLEDAddressTime;
       updateCount = 0;
     }
     if (strncmp(inputString, "SP", 2) == 0) {
       setToBackground();
       modulationState = false;
       unsigned long currentTime = micros();
-      float timePerCycle = float(currentTime - modulationStartTime) / float(updateCount);
-      Serial.print("microsecs/LED update: ");
+      float timePerCycle = (updateCount > 0) ? (float(currentTime - modulationStartTime) / float(updateCount)) : 0.0f;
+      Serial.print(F("microsecs/LED update: "));
       Serial.println(timePerCycle);
     }
     if (strncmp(inputString, "BL", 2) == 0) {
-      Serial.println(".");
+      Serial.println(F("."));
       setToOff();
       int delayInMs = round(float(blinkDurMicroSecs) / 1e3);
       delay(delayInMs);
     }
     if (strncmp(inputString, "FQ", 2) == 0) {
       // Carrier modulation frequency (float Hz)
-      fmCycleDurMicroSecs = round(clockAdjustFactor * 1e6 / atof(inputString));
-      recip_fmCycleDurMicroSecs = 1 / float(fmCycleDurMicroSecs);
-      Serial.println(atof(inputString + 2));
+      float freq = atof(inputString + 2);
+      if (freq > 0.0f) {
+        fmCycleDurMicroSecs = round(clockAdjustFactor * 1e6 / freq);
+        updatePhaseScales();
+        fmCycleStartTime = micros();
+      }
+      Serial.println(freq);
     }
     if (strncmp(inputString, "CN", 2) == 0) {
       // fmContrast (0-1 float)
-      fmContrast = atof(inputString + 2);
-      Serial.println(atof(inputString + 2));
+      fmContrast = constrain(atof(inputString + 2), 0.0f, 1.0f);
+      fmContrastU16 = (uint16_t)round(fmContrast * 65535.0f);
+      Serial.println(fmContrast);
     }
     if (strncmp(inputString, "BG", 2) == 0) {
       setToBackground();
-      Serial.println(".");
+      Serial.println(F("."));
       modulationState = false;
     }
     if (strncmp(inputString, "DK", 2) == 0) {
       setToOff();
-      Serial.println(".");
+      Serial.println(F("."));
       modulationState = false;
     }
     if (strncmp(inputString, "DM", 2) == 0) {
@@ -785,16 +1057,19 @@ void updateCompoundRange() {
   // waveform across an entire cycle and store the range to be
   // used later to scale the levels to within 0 and 1.
   if (fmWaveformIndex < 5) return;
-  compoundRange[0] = 0;
-  compoundRange[1] = 1;
-  float newRange[2] = { 0, 0 };
-  float phase = 0;
-  float level = 0;
+  compoundRange[0] = 0.0f;
+  compoundRange[1] = 1.0f;
+  float newRange[2] = { 0.0f, 0.0f };
   for (int ii = 0; ii < 1000; ii++) {
-    phase = float(ii) / 1000;
-    level = calcFrequencyModulation(phase);
-    newRange[0] = min(newRange[0], level);
-    newRange[1] = max(newRange[1], level);
+    float phase = float(ii) / 1000.0f;
+    float level = calcFrequencyModulation(phase);
+    if (ii == 0) {
+      newRange[0] = level;
+      newRange[1] = level;
+    } else {
+      newRange[0] = min(newRange[0], level);
+      newRange[1] = max(newRange[1], level);
+    }
   }
   compoundRange[0] = newRange[0];
   compoundRange[1] = newRange[1];
@@ -802,19 +1077,21 @@ void updateCompoundRange() {
 
 void identifyActiveLEDs() {
   nActiveLEDs = 0;
+  activeLedMask = 0;
   // Identify those LEDs that are pinned and remove them from the active list
-  for (int ii = 0; ii < nLEDs; ii++) {
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
     if (settingsHigh[ii] != settingsLow[ii]) {
       ledUpdateOrder[nActiveLEDs] = ii;
+      activeLedMask |= (1U << ii);
       nActiveLEDs++;
     }
   }
 }
 
 void updateBackgroundSettings() {
-  for (int ii = 0; ii < nLEDs; ii++) {
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
     if (bimodalModFlag) {
-      background[ii] = (uint16_t)round(((unsigned long)settingsHigh[ii] + (unsigned long)settingsLow[ii]) / 2);
+      background[ii] = (uint16_t)(((unsigned long)settingsHigh[ii] + (unsigned long)settingsLow[ii] + 1UL) >> 1);
     } else {
       background[ii] = settingsLow[ii];
     }
@@ -822,15 +1099,19 @@ void updateBackgroundSettings() {
 }
 
 void setToDirectSettings() {
-  for (int ii = 0; ii < nLEDs; ii++) {
+  resetDither();
+  spectrumIsOff = true;
+  needTurnOnMask = 0;
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
     // Get the setting for this LED
-    float floatSettingLED = float(settingsDirect[ii]) * recip_settingScale;
-    // gamma correct floatSettingLED if requested
+    uint16_t val = settingsDirect[ii];
+    // gamma correct if requested
     if (gammaCorrectInDirectMode) {
-      floatSettingLED = applyGammaCorrect(floatSettingLED, ii);
+      val = interpLUT(gammaTable[ii], val, gammaShift, true);
     }
-    // Convert the floatSettingLED to a 12 bit integer
-    int settingLED = round(floatSettingLED * maxLevelVal);
+    if (val > 0U) spectrumIsOff = false;
+    // Convert the 16-bit setting to a 12-bit integer
+    int settingLED = (int)(((uint32_t)val * maxLevelVal + 32767UL) / settingScale);
     if (simulatePrizmatix) {
       if (settingLED > (maxLevelVal / 2)) {
         digitalWrite(LED_BUILTIN, HIGH);
@@ -844,13 +1125,26 @@ void setToDirectSettings() {
 }
 
 void setToBackground() {
-  for (int ii = 0; ii < nLEDs; ii++) {
-    // Get the setting for this LED
-    float floatSettingLED = float(background[ii]) * recip_settingScale;
-    // gamma correct floatSettingLED
-    floatSettingLED = applyGammaCorrect(floatSettingLED, ii);
-    // Convert the floatSettingLED to a 12 bit integer
-    int settingLED = round(floatSettingLED * maxLevelVal);
+  resetDither();
+  needTurnOnMask = 0;
+
+  // Determine the valid modulation coordinate u for the background state
+  uint16_t uBg = bimodalModFlag ? 32768U : 0U;
+  if ((uBg == 0U && lowArmIsAllZero) || (uBg == 65535U && highArmIsAllZero)) {
+    setToOff();
+    return;
+  }
+
+  // Clamp background into the valid turn-on domain so all active LEDs ignite cleanly
+  uBg = constrain(uBg, uMinOn, uMaxOn);
+  spectrumIsOff = false;
+
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
+    // Get the valid background setting for this LED and apply gamma correction
+    uint16_t target = calcTargetForLED(ii, uBg);
+    uint16_t val = interpLUT(gammaTable[ii], target, gammaShift, true);
+    // Convert the 16-bit setting to a 12-bit integer
+    int settingLED = (int)(((uint32_t)val * maxLevelVal + 32767UL) / settingScale);
     if (simulatePrizmatix) {
       if (settingLED > (maxLevelVal / 2)) {
         digitalWrite(LED_BUILTIN, HIGH);
@@ -864,72 +1158,133 @@ void setToBackground() {
 }
 
 void setToOff() {
+  resetDither();
+  spectrumIsOff = true;
+  needTurnOnMask = 0;
   if (simulatePrizmatix) {
     // Use the built in Arduino LED, which has a binary state
     digitalWrite(LED_BUILTIN, LOW);
   } else {
     // Loop through the LEDs and set them to zero
-    for (int ii = 0; ii < nLEDs; ii++) {
+    for (uint8_t ii = 0; ii < nLEDs; ii++) {
       writeToOneCombiLED(0, ii);
     }
   }
 }
 
-void updateLED(float fmCyclePhase, float amCyclePhase, float rampCyclePhase, int ledIndex) {
-  // Adjust the fmCyclePhase for the fmPhaseOffset
-  fmCyclePhase = phaseWrap(fmCyclePhase + fmPhaseOffset);
-  // Adjust the amCyclePhase for the amPhaseOffset
-  amCyclePhase = phaseWrap(amCyclePhase + amPhaseOffset);
-  // Get the level for the current fmCyclePhase (0-1)
-  float floatLevel = returnFrequencyModulation(fmCyclePhase);
-  // If we have a bimodal modulation, then we will work with
-  // levels and contrasts centered around 0 [-0.5 0.5]
+void updateLED(uint16_t fmPhase, uint16_t amPhase, uint16_t rampPhase, uint8_t ledIndex) {
+  // 1. Get the FM level (0..65535); uint16_t addition wraps phase modulo 65536 automatically
+  uint16_t level = interpLUT(fmModTable, fmPhase + fmPhaseOffsetU16, fmShift, interpolateFmWaveform);
+
+  // 2. Compute modulation magnitude and apply contrast, AM, and Ramp (skipping inactive terms)
+  bool isPos = true;
+  uint32_t mag;
   if (bimodalModFlag) {
-    floatLevel = floatLevel - 0.5;
+    isPos = (level >= 32768U);
+    mag = isPos ? (level - 32768U) : (32768U - level);  // 0..32768
+  } else {
+    mag = level;                                        // 0..65535
   }
-  // Scale according to the fmContrast value
-  floatLevel = fmContrast * floatLevel;
-  // Apply any amplitude modulation
-  floatLevel = returnAmplitudeModulation(amCyclePhase) * floatLevel;
-  // Apply any ramp modulation
-  floatLevel = returnRampModulation(rampCyclePhase) * floatLevel;
-  // Obtain the floating-point values of the background, 
-  // settings high, and settings low
-  float floatBackground = (float)background[ledIndex] * recip_settingScale;
-  float floatSettingsLow = (float)settingsLow[ledIndex] * recip_settingScale;
-  float floatSettingsHigh = (float)settingsHigh[ledIndex] * recip_settingScale;
-  // Calculate the LED setting differently for a unimodal or a
-  // bimodal modulation
-  float floatSettingLED = 0;
+
+  if (fmContrastU16 < 65535U) {
+    mag = (mag * fmContrastU16) >> 16;
+  }
+  if (amWaveformIndex > 0) {
+    uint16_t amVal = interpLUT(amModTable, amPhase + amPhaseOffsetU16, amShift, interpolateAmWaveform);
+    mag = (mag * amVal) >> 16;
+  }
+  if ((rampWaveformIndex > 0) && (modDurMicroSecs > 0)) {
+    uint16_t rampVal = interpLUT(rampModTable, rampPhase, rampShift, interpolateRampWaveform);
+    mag = (mag * rampVal) >> 16;
+  }
+
+  // 3. Map to unified modulation coordinate u in [0, 65535] (0 = settingsLow, 65535 = settingsHigh)
+  uint16_t u;
   if (bimodalModFlag) {
-    // Get the floatSettingLED as the proportional distance between
-    // the background and the low or high setting value for this
-    // LED as appropriate.
-    if (floatLevel < 0) {
-      floatLevel = max(floatLevel, -0.5);
-      floatLevel = abs(floatLevel * 2);
-      floatSettingLED = floatBackground - floatLevel * (floatBackground - floatSettingsLow);
+    if (isPos) {
+      u = (mag >= 32767UL) ? 65535U : (uint16_t)(32768UL + mag);
     } else {
-      floatLevel = min(floatLevel, 0.5);
-      floatLevel = floatLevel * 2;
-      floatSettingLED = floatBackground + floatLevel * (floatSettingsHigh - floatBackground);
+      u = (mag >= 32768UL) ? 0U : (uint16_t)(32768UL - mag);
     }
   } else {
-    // ensure that level is within the 0-1 range
-    floatLevel = max(floatLevel, 0);
-    floatLevel = min(floatLevel, 1);
-    // Get the floatSettingLED as the proportional
-    // distance between the low and high setting value for this LED
-    floatSettingLED = floatLevel * (floatSettingsHigh - floatSettingsLow) + floatSettingsLow;
+    u = (uint16_t)mag;
   }
-  // Clamp the result to ensure it's within the valid 0.0 to 1.0 range
-  floatSettingLED = max(floatSettingLED, 0.0f);
-  floatSettingLED = min(floatSettingLED, 1.0f);
-  // gamma correct floatSettingLED
-  floatSettingLED = applyGammaCorrect(floatSettingLED, ledIndex);
-  // Convert the floatSettingLED to a 12 bit integer
-  int settingLED = (int)(floatSettingLED * maxLevelVal + 0.5f);
-  // Update the LED (about 230 microseconds)
+
+  // 4. Enforce the valid spectral domain and driver hysteresis
+  if (lowArmIsAllZero && !highArmIsAllZero) {
+    if (spectrumIsOff) {
+      if (u >= uMinOn) {
+        if (u > uMaxOn) u = uMaxOn;
+        spectrumIsOff = false;
+        needTurnOnMask = activeLedMask & ~(1U << ledIndex);
+      } else {
+        u = 0U;  // Remain at true zero until all active LEDs can turn on together
+      }
+    } else if (needTurnOnMask != 0U) {
+      // Ensure every active LED receives >= uMinOn during the turn-on sweep
+      u = constrain(u, uMinOn, uMaxOn);
+      needTurnOnMask &= ~(1U << ledIndex);
+    } else {
+      if (u < uMinOff) {
+        spectrumIsOff = true;
+        u = 0U;  // Snap cleanly to true zero before any LED drops out
+      } else if (u > uMaxOff) {
+        u = uMaxOff;
+      }
+    }
+  } else if (highArmIsAllZero && !lowArmIsAllZero) {
+    if (spectrumIsOff) {
+      if (u <= uMaxOn) {
+        if (u < uMinOn) u = uMinOn;
+        spectrumIsOff = false;
+        needTurnOnMask = activeLedMask & ~(1U << ledIndex);
+      } else {
+        u = 65535U;  // Remain at true zero (high arm)
+      }
+    } else if (needTurnOnMask != 0U) {
+      u = constrain(u, uMinOn, uMaxOn);
+      needTurnOnMask &= ~(1U << ledIndex);
+    } else {
+      if (u > uMaxOff) {
+        spectrumIsOff = true;
+        u = 65535U;
+      } else if (u < uMinOff) {
+        u = uMinOff;
+      }
+    }
+  } else if (!lowArmIsAllZero && !highArmIsAllZero) {
+    // Non-dark modulation: clamp to valid boundaries so no LED ever drops out
+    if (spectrumIsOff) {
+      spectrumIsOff = false;
+      needTurnOnMask = activeLedMask;
+    }
+    if (needTurnOnMask != 0U) {
+      u = constrain(u, uMinOn, uMaxOn);
+      needTurnOnMask &= ~(1U << ledIndex);
+    } else {
+      u = constrain(u, uMinOff, uMaxOff);
+    }
+  }
+
+  // 5. Compute the 16-bit linear target intensity for this LED and apply gamma correction
+  uint16_t target = calcTargetForLED(ledIndex, u);
+  uint16_t gammaOut = interpLUT(gammaTable[ledIndex], target, gammaShift, true);
+
+  // 6. Convert the 16-bit gamma-corrected level to a 12-bit integer using
+  //    4-bit integer sigma-delta dithering (16 sub-levels per DAC step)
+  int settingLED = 0;
+  if (gammaOut == 0U) {
+    ditherError[ledIndex] = 0;
+  } else if (gammaOut >= 65520U) {
+    settingLED = maxLevelVal;
+    ditherError[ledIndex] = 0;
+  } else {
+    uint16_t acc = gammaOut + ditherError[ledIndex];
+    settingLED = acc >> 4;               // 0..4095
+    ditherError[ledIndex] = acc & 0x0F;  // Remainder 0..15
+  }
+
+  // Update the LED (about 234 microseconds over 400 kHz I2C)
   if (simulatePrizmatix) {
     pulseWidthModulate(settingLED);
   } else {
@@ -937,56 +1292,17 @@ void updateLED(float fmCyclePhase, float amCyclePhase, float rampCyclePhase, int
   }
 }
 
-float returnFrequencyModulation(float fmCyclePhase) {
-  // Clamp input to valid range [0.0, 1.0]
-  if (fmCyclePhase <= 0.0f) {
-    return float(fmModTable[0]) * recip_settingScale;
-  }
-  if (fmCyclePhase >= 1.0f) {
-    return float(fmModTable[nFmModLevels - 1]) * recip_settingScale;
-  }
-  // Calculate the table index using fixed-point representation (16.16 format).
-  uint32_t fixedCell = (uint32_t)(fmCyclePhase * (nFmModLevels - 1) * FIXED_POINT_SCALE);
-  uint16_t fixedLevel = 0;  // This will hold the result scaled by settingScale
-  if (interpolateFmWaveform) {
-    // --- Linear Interpolation using Integer Math ---
-    // Get the integer part (index of the lower table entry)
-    int lowCell = fixedCell >> FIXED_POINT_SHIFT;
-    // lowCell should be <= nFmModLevels - 2 because we clamped fmCyclePhase < 1.0
-    // Get the fractional part (scaled by FIXED_POINT_SCALE)
-    uint32_t mantissa = fixedCell & (FIXED_POINT_SCALE - 1);
-    // Get the two table values (these are scaled by settingScale)
-    int val1 = fmModTable[lowCell];
-    int val2 = fmModTable[lowCell + 1];
-    int diff = val2 - val1;
-    // Calculate the interpolated offset: (mantissa * diff) / FIXED_POINT_SCALE
-    // Use int32_t for the multiplication to avoid overflow.
-    int interpolated_offset = ((int32_t)mantissa * diff) >> FIXED_POINT_SHIFT;
-    fixedLevel = val1 + interpolated_offset;
-  } else {
-    // --- Nearest-Neighbor using Integer Math ---
-    // Round the fixed-point index to the nearest integer index
-    // Add half the scale factor before shifting right.
-    int roundedIndex = (fixedCell + FIXED_POINT_HALF) >> FIXED_POINT_SHIFT;
-    // Clamp index to valid range (though rounding near edges might exceed bounds slightly)
-    if (roundedIndex < 0) roundedIndex = 0;
-    if (roundedIndex >= nFmModLevels) roundedIndex = nFmModLevels - 1;
-    fixedLevel = fmModTable[roundedIndex];
-  }
-  // Return the result scaled back to the 0.0 to 1.0 range using the pre-calculated reciprocal
-  return float(fixedLevel) * recip_settingScale;
-}
-
 void updateFmModTable() {
-  for (int ii = 0; ii < nFmModLevels; ii++) {
-    float fmCyclePhase = float(ii) / (nFmModLevels - 1);
-    float modLevel = calcFrequencyModulation(fmCyclePhase);
-    fmModTable[ii] = floor(modLevel * settingScale);
+  for (uint8_t ii = 0; ii < nFmModLevels; ii++) {
+    float fmCyclePhase = float(ii) / float(nFmModLevels - 1);
+    float modLevel = constrain(calcFrequencyModulation(fmCyclePhase), 0.0f, 1.0f);
+    fmModTable[ii] = (uint16_t)round(modLevel * settingScale);
   }
   if (attemptToInterpolateWaveforms) {
     // Set the interpolateFmWaveform state to false unless the waveform
-    // is continuous (e.g., sinusoidal)
-    if ((fmWaveformIndex == 1) || (fmWaveformIndex == 5)) {
+    // is continuous (sinusoid, saw-tooth, or compound)
+    if ((fmWaveformIndex == 1) || (fmWaveformIndex == 3) ||
+        (fmWaveformIndex == 4) || (fmWaveformIndex == 5)) {
       interpolateFmWaveform = true;
     } else {
       interpolateFmWaveform = false;
@@ -1000,18 +1316,18 @@ float calcFrequencyModulation(float fmCyclePhase) {
   // Provides a continuous level, between 0-1, for a given waveform
   // at the specified phase position. We default to a half-on level
   // if not otherwise specified
-  float level = 0.5;
+  float level = 0.5f;
 
   // Sinusoid
   if (fmWaveformIndex == 1) {
-    level = ((sin(2 * pi * fmCyclePhase) + 1) / 2);
+    level = (sin(2.0f * pi * fmCyclePhase) + 1.0f) * 0.5f;
   }
   // Square wave, off then on
   if (fmWaveformIndex == 2) {
-    if (fmCyclePhase >= 0.5) {
-      level = 1;
+    if (fmCyclePhase >= 0.5f) {
+      level = 1.0f;
     } else {
-      level = 0;
+      level = 0.0f;
     }
   }
   // Saw-tooth, ramping on and then sudden off
@@ -1020,16 +1336,17 @@ float calcFrequencyModulation(float fmCyclePhase) {
   }
   // Saw-tooth, ramping off and then sudden on
   if (fmWaveformIndex == 4) {  // saw off
-    level = 1 - fmCyclePhase;
+    level = 1.0f - fmCyclePhase;
   }
   // Compound sinusoidal modulation
   if (fmWaveformIndex == 5) {
-    level = 0;
-    for (int ii = 0; ii < 5; ii++) {
-      level = level + compoundAmps[ii] * sin(compoundHarmonics[ii] * 2 * pi * fmCyclePhase - compoundPhases[ii]);
+    level = 0.0f;
+    for (uint8_t ii = 0; ii < 5; ii++) {
+      level = level + compoundAmps[ii] * sin(compoundHarmonics[ii] * 2.0f * pi * fmCyclePhase - compoundPhases[ii]);
     }
     // Use the pre-computed "compoundRange" to place level in the 0-1 range
-    level = (level - compoundRange[0]) / (compoundRange[1] - compoundRange[0]);
+    float span = compoundRange[1] - compoundRange[0];
+    level = (span > 0.0f) ? ((level - compoundRange[0]) / span) : 0.5f;
   }
   // White noise; note that the frequency and phase values are not relevant in this case
   // Need to improve this so that the set of 8 LEDs receive the same float level to avoid
@@ -1040,54 +1357,11 @@ float calcFrequencyModulation(float fmCyclePhase) {
   return level;
 }
 
-
-float returnAmplitudeModulation(float amCyclePhase) {
-  // Clamp input to valid range [0.0, 1.0]
-  if (amCyclePhase <= 0.0f) {
-    // Return the first value from the table, scaled back to 0-1 range
-    return float(amModTable[0]) * recip_settingScale;
-  }
-  if (amCyclePhase >= 1.0f) {
-    // Return the last value from the table, scaled back to 0-1 range
-    return float(amModTable[nAmModLevels - 1]) * recip_settingScale;
-  }
-  // Calculate the table index using fixed-point representation (16.16 format).
-  // Multiply by (nAmModLevels - 1) for table position, then scale up.
-  uint32_t fixedCell = (uint32_t)(amCyclePhase * (nAmModLevels - 1) * FIXED_POINT_SCALE);
-  uint16_t fixedLevel = 0;  // This will hold the result scaled by settingScale
-  if (interpolateAmWaveform) {
-    // --- Linear Interpolation using Integer Math ---
-    // Get the integer part (index of the lower table entry)
-    int lowCell = fixedCell >> FIXED_POINT_SHIFT;
-    // lowCell should be <= nAmModLevels - 2 because we clamped amCyclePhase < 1.0
-    // Get the fractional part (scaled by FIXED_POINT_SCALE)
-    uint32_t mantissa = fixedCell & (FIXED_POINT_SCALE - 1);
-    // Get the two table values (these are scaled by settingScale)
-    int val1 = amModTable[lowCell];
-    int val2 = amModTable[lowCell + 1];
-    int diff = val2 - val1;
-    // Calculate the interpolated offset: (mantissa * diff) / FIXED_POINT_SCALE
-    // Use int32_t for the multiplication to avoid overflow.
-    int interpolated_offset = ((int32_t)mantissa * diff) >> FIXED_POINT_SHIFT;
-    fixedLevel = val1 + interpolated_offset;
-  } else {
-    // --- Nearest-Neighbor using Integer Math ---
-    // Round the fixed-point index to the nearest integer index
-    int roundedIndex = (fixedCell + FIXED_POINT_HALF) >> FIXED_POINT_SHIFT;
-    // Clamp index to valid range
-    if (roundedIndex < 0) roundedIndex = 0;
-    if (roundedIndex >= nAmModLevels) roundedIndex = nAmModLevels - 1;
-    fixedLevel = amModTable[roundedIndex];
-  }
-  // Return the result scaled back to the 0.0 to 1.0 range using the pre-calculated reciprocal
-  return (float)fixedLevel * recip_settingScale;
-}
-
 void updateAmModTable() {
-  for (int ii = 0; ii < nAmModLevels; ii++) {
-    float amCyclePhase = float(ii) / (nAmModLevels - 1);
-    float modLevel = calcAmplitudeModulation(amCyclePhase);
-    amModTable[ii] = floor(modLevel * settingScale);
+  for (uint8_t ii = 0; ii < nAmModLevels; ii++) {
+    float amCyclePhase = float(ii) / float(nAmModLevels - 1);
+    float modLevel = constrain(calcAmplitudeModulation(amCyclePhase), 0.0f, 1.0f);
+    amModTable[ii] = (uint16_t)round(modLevel * settingScale);
   }
   // Set the interpolateAmWaveform state to false unless the waveform
   // is continuous (e.g., sinusoidal)
@@ -1098,77 +1372,35 @@ void updateAmModTable() {
       interpolateAmWaveform = false;
     }
   } else {
-    interpolateRampWaveform = false;
+    interpolateAmWaveform = false;
   }
 }
 
 float calcAmplitudeModulation(float amCyclePhase) {
-  float modLevel = 1.0;
+  float modLevel = 1.0f;
   if (amWaveformIndex == 0) {
     // No amplitude modulation
   }
   if (amWaveformIndex == 1) {
     // Sinusoid amplitude modulation
-    modLevel = (sin(2 * pi * amCyclePhase) + 1) / 2;
+    modLevel = (sin(2.0f * pi * amCyclePhase) + 1.0f) * 0.5f;
   }
   if (amWaveformIndex == 2) {
     // Square-wave amplitude modulation
-    if (amCyclePhase >= 0.5) {
-      modLevel = 1;
+    if (amCyclePhase >= 0.5f) {
+      modLevel = 1.0f;
     } else {
-      modLevel = 0;
+      modLevel = 0.0f;
     }
   }
   return modLevel;
 }
 
-float returnRampModulation(float rampCyclePhase) {
-  // Clamp input to valid range [0.0, 1.0]
-  if (rampCyclePhase <= 0.0f) {
-    // Return the first value from the table, scaled back to 0-1 range
-    return float(rampModTable[0]) * recip_settingScale;
-  }
-  if (rampCyclePhase >= 1.0f) {
-    // Return the last value from the table, scaled back to 0-1 range
-    return float(rampModTable[nRampModLevels - 1]) * recip_settingScale;
-  }
-  // Calculate the table index using fixed-point representation (16.16 format).
-  // Multiply by (nRampModLevels - 1) for table position, then scale up.
-  uint32_t fixedCell = (uint32_t)(rampCyclePhase * (nRampModLevels - 1) * FIXED_POINT_SCALE);
-  uint16_t fixedLevel = 0;  // This will hold the result scaled by settingScale
-  if (interpolateRampWaveform) {
-    // --- Linear Interpolation using Integer Math ---
-    // Get the integer part (index of the lower table entry)
-    int lowCell = fixedCell >> FIXED_POINT_SHIFT;
-    // lowCell should be <= nRampModLevels - 2 because we clamped rampCyclePhase < 1.0
-    // Get the fractional part (scaled by FIXED_POINT_SCALE)
-    uint32_t mantissa = fixedCell & (FIXED_POINT_SCALE - 1);
-    // Get the two table values (these are scaled by settingScale)
-    int val1 = rampModTable[lowCell];
-    int val2 = rampModTable[lowCell + 1];
-    int diff = val2 - val1;
-    // Calculate the interpolated offset: (mantissa * diff) / FIXED_POINT_SCALE
-    // Use int32_t for the multiplication to avoid overflow.
-    int interpolated_offset = ((int32_t)mantissa * diff) >> FIXED_POINT_SHIFT;
-    fixedLevel = val1 + interpolated_offset;
-  } else {
-    // --- Nearest-Neighbor using Integer Math ---
-    // Round the fixed-point index to the nearest integer index
-    int roundedIndex = (fixedCell + FIXED_POINT_HALF) >> FIXED_POINT_SHIFT;
-    // Clamp index to valid range
-    if (roundedIndex < 0) roundedIndex = 0;
-    if (roundedIndex >= nRampModLevels) roundedIndex = nRampModLevels - 1;
-    fixedLevel = rampModTable[roundedIndex];
-  }
-  // Return the result scaled back to the 0.0 to 1.0 range using the pre-calculated reciprocal
-  return (float)fixedLevel * recip_settingScale;
-}
-
 void updateRampModTable() {
-  for (int ii = 0; ii < nRampModLevels; ii++) {
-    float rampCyclePhase = float(ii) / (nRampModLevels - 1);
-    float modLevel = calcRampModulation(rampCyclePhase);
-    rampModTable[ii] = floor(modLevel * settingScale);
+  for (uint8_t ii = 0; ii < nRampModLevels; ii++) {
+    float rampCyclePhase = float(ii) / float(nRampModLevels - 1);
+    float modLevel = constrain(calcRampModulation(rampCyclePhase), 0.0f, 1.0f);
+    rampModTable[ii] = (uint16_t)round(modLevel * settingScale);
   }
   // Handle waveform interpolation
   if (attemptToInterpolateWaveforms) {
@@ -1179,7 +1411,7 @@ void updateRampModTable() {
 }
 
 float calcRampModulation(float rampCyclePhase) {
-  float modLevel = 1.0;
+  float modLevel = 1.0f;
   if (rampWaveformIndex == 0) {
     // No ramp
   }
@@ -1189,89 +1421,56 @@ float calcRampModulation(float rampCyclePhase) {
   }
   if (rampWaveformIndex == 2) {
     // Half-cosine
-    modLevel = (cos(pi + pi * rampCyclePhase) + 1) / 2;
+    modLevel = (cos(pi + pi * rampCyclePhase) + 1.0f) * 0.5f;
   }
   return modLevel;
 }
 
 void updateGammaTable() {
   // Loop over the LEDs
-  for (int ii = 0; ii < nLEDs; ii++) {
+  for (uint8_t ii = 0; ii < nLEDs; ii++) {
     // Receive a set of gammaParams that specify the
     // polynomial form of the gamma correction
     float gammaParams[nGammaParams];
-    for (int kk = 0; kk < nGammaParams; kk++) {
+    for (uint8_t kk = 0; kk < nGammaParams; kk++) {
       waitForNewString();
       gammaParams[kk] = atof(inputString);
       Serial.println(gammaParams[kk]);
       clearInputString();
     }
-    // Use this set of gammaParams to populate the gammaTable
-    // Note we skip the first entry as this has an obligatory
-    // value of zero.
-    for (int jj = 1; jj < nGammaLevels - 1; jj++) {
-      float input = float(jj) / (nGammaLevels - 1);
-      float corrected = 0;
-      for (int kk = 0; kk < nGammaParams; kk++) {
+    // Use this set of gammaParams to populate the gammaTable.
+    // Note we set the first entry to an obligatory value of zero.
+    gammaTable[ii][0] = 0;
+    for (uint8_t jj = 1; jj < nGammaLevels - 1; jj++) {
+      float input = float(jj) / float(nGammaLevels - 1);
+      float corrected = 0.0f;
+      for (uint8_t kk = 0; kk < nGammaParams; kk++) {
         corrected = corrected + gammaParams[kk] * pow(input, (nGammaParams - 1) - kk);
       }
-      gammaTable[ii][jj] = min(round(corrected * settingScale), settingScale);
+      long val = lround(corrected * settingScale);
+      gammaTable[ii][jj] = (uint16_t)constrain(val, 0L, (long)settingScale);
     }
     gammaTable[ii][nGammaLevels - 1] = settingScale;
   }
 }
 
-
-float applyGammaCorrect(float floatSettingLED, int ledIndex) {
-  // Clamp input to valid range [0.0, 1.0] - important for fixed-point calculation
-  if (floatSettingLED <= 0.0f) {
-    return 0.0f;  // Gamma table starts at 0
-  }
-  if (floatSettingLED >= 1.0f) {
-    // Return the maximum value from the table, scaled back to 0-1 range
-    return float(gammaTable[ledIndex][nGammaLevels - 1]) * recip_settingScale;
-  }
-  // Calculate the table index using fixed-point representation (16.16 format).
-  // Multiply by (nGammaLevels - 1) for table position, then scale up.
-  uint32_t fixedCell = (uint32_t)(floatSettingLED * (nGammaLevels - 1) * FIXED_POINT_SCALE);
-  // Get the integer part (index of the lower table entry)
-  int lowCell = fixedCell >> FIXED_POINT_SHIFT;
-  // Get the fractional part (scaled by FIXED_POINT_SCALE)
-  uint32_t mantissa = fixedCell & (FIXED_POINT_SCALE - 1);  // = fixedCell % FIXED_POINT_SCALE
-  // --- Perform Linear Interpolation using Integer Math ---
-  // Get the two table values (these are scaled by settingScale)
-  uint16_t val1 = gammaTable[ledIndex][lowCell];
-  int val2 = gammaTable[ledIndex][lowCell + 1];  // lowCell is already checked <= nGammaLevels - 2 by input clamping
-  uint16_t diff = val2 - val1;
-  // Calculate the interpolated offset: (mantissa * diff) / FIXED_POINT_SCALE
-  // Use int32_t for the multiplication to avoid overflow.
-  // The right shift performs the division by FIXED_POINT_SCALE.
-  uint16_t interpolated_offset = ((int32_t)mantissa * diff) >> FIXED_POINT_SHIFT;
-  // Calculate the final corrected level, still scaled by settingScale
-  uint16_t fixedLevel = val1 + interpolated_offset;
-  // Return the result scaled back to the 0.0 to 1.0 range using the pre-calculated reciprocal
-  // Multiplication is faster than division.
-  return (float)fixedLevel * recip_settingScale;
-}
-
 void updateDurVariables(float oldClockAdjustFactor, float newClockAdjustFactor) {
-  fmCycleDurMicroSecs = round((float(fmCycleDurMicroSecs) / oldClockAdjustFactor) * newClockAdjustFactor);
-  amCycleDurMicroSecs = round((float(amCycleDurMicroSecs) / oldClockAdjustFactor) * newClockAdjustFactor);
-  modDurMicroSecs = round((float(modDurMicroSecs) / oldClockAdjustFactor) * newClockAdjustFactor);
-  blinkDurMicroSecs = round((float(blinkDurMicroSecs) / oldClockAdjustFactor) * newClockAdjustFactor);
-  rampDurMicroSecs = round((float(rampDurMicroSecs) / oldClockAdjustFactor) * newClockAdjustFactor);
+  float ratio = newClockAdjustFactor / oldClockAdjustFactor;
+  fmCycleDurMicroSecs = round(float(fmCycleDurMicroSecs) * ratio);
+  amCycleDurMicroSecs = round(float(amCycleDurMicroSecs) * ratio);
+  modDurMicroSecs     = round(float(modDurMicroSecs) * ratio);
+  blinkDurMicroSecs   = round(float(blinkDurMicroSecs) * ratio);
+  rampDurMicroSecs    = round(float(rampDurMicroSecs) * ratio);
 
-  // Update the recip variables
-  recip_fmCycleDurMicroSecs = 1 / float(fmCycleDurMicroSecs);
-  recip_amCycleDurMicroSecs = 1 / float(amCycleDurMicroSecs);
-  recip_rampDurMicroSecs = 1 / float(rampDurMicroSecs);
+  // Update the pre-computed phase scale variables
+  updatePhaseScales();
 }
 
 float phaseWrap(float phase) {
   while (phase >= 1.0f) {  // Use while in case offset makes it >= 2.0
     phase -= 1.0f;
   }
-  while (phase < 0.0f) {  // Use while in case offset makes it < -1.0
+  while (phase < 0.0f) {   // Use while in case offset makes it < -1.0
     phase += 1.0f;
   }
   return phase;
@@ -1279,36 +1478,28 @@ float phaseWrap(float phase) {
 
 void pulseWidthModulate(int setting) {
   // Use pulse-width modulation to vary the
-  // intensity of the built in Arduino LED
+  // intensity of the built-in Arduino LED
+  setting = constrain(setting, 0, maxLevelVal);
   float portionOn = float(setting) / float(maxLevelVal);
-  int timeOn = round(minLEDAddressTime * portionOn);
-  int timeOff = minLEDAddressTime - timeOn;
-  unsigned long startTime = micros();
-  unsigned long currTime = micros();
-  digitalWrite(LED_BUILTIN, HIGH);
-  bool notDone = true;
-  while (notDone) {
-    currTime = micros();
-    if ((currTime - startTime) > timeOn) {
-      notDone = false;
-    }
+  unsigned long timeOn = round(minLEDAddressTime * portionOn);
+  unsigned long timeOff = minLEDAddressTime - timeOn;
+
+  if (timeOn > 0) {
+    unsigned long startTime = micros();
+    digitalWrite(LED_BUILTIN, HIGH);
+    while ((micros() - startTime) < timeOn) {}
   }
-  startTime = micros();
-  digitalWrite(LED_BUILTIN, LOW);
-  notDone = true;
-  while (notDone) {
-    currTime = micros();
-    if ((currTime - startTime) > timeOff) {
-      notDone = false;
-    }
+  if (timeOff > 0) {
+    unsigned long startTime = micros();
+    digitalWrite(LED_BUILTIN, LOW);
+    while ((micros() - startTime) < timeOff) {}
   }
 }
 
 // Send a setting to a wired LED
 void writeToOneCombiLED(int level, int ledIndex) {
   // sanitize the input
-  level = max(level, 0);
-  level = min(level, maxLevelVal);
+  level = constrain(level, 0, maxLevelVal);
   // write the values
   Wire.beginTransmission(0x70);
   Wire.write(1 << ledIndex);
@@ -1321,34 +1512,28 @@ void writeToOneCombiLED(int level, int ledIndex) {
 }
 
 void pollSerialPort() {
-  // Detect the case that we have received a complete string but
-  // have not yet finished doing something with it. In this case,
-  // do not accept anything further from the buffer
   if ((stringComplete) && (inputCharIndex == 0)) return;
-  // See if there is something in the buffer
   while (Serial.available()) {
-    // get the new byte:
     char inChar = (char)Serial.read();
-    // add it to the inputString:
-    inputString[inputCharIndex] = inChar;
-    inputCharIndex++;
-    if (inputCharIndex >= inputStringLen) {
-      Serial.println("ERROR: Input overflow inputString buffer");
+    // Treat either CR or LF as a command terminator
+    if (inChar == '\n' || inChar == '\r') {
+      if (inputCharIndex == 0) continue;  // Ignore trailing LF from CRLF
+      inputString[inputCharIndex] = '\0';
+      stringComplete = true;
+      inputCharIndex = 0;
+      return;
+    }
+    if (inputCharIndex >= (inputStringLen - 1)) {
+      Serial.println(F("ERROR: Input overflow inputString buffer"));
       clearInputString();
       return;
     }
-    // if the incoming character is a newline,
-    // set a flag so the main loop can
-    // do something about it.
-    if (inChar == '\n') {
-      stringComplete = true;
-      inputCharIndex = 0;
-    }
+    inputString[inputCharIndex] = inChar;
+    inputCharIndex++;
   }
 }
 
 void waitForNewString() {
-  bool stillWaiting = true;
   while (!stringComplete) {
     pollSerialPort();
   }
@@ -1356,8 +1541,8 @@ void waitForNewString() {
 
 // Clean-up after receiving inputString
 void clearInputString() {
-  for (int ii = 0; ii < inputStringLen; ii++) {
-    inputString[ii] = "";
+  for (uint8_t ii = 0; ii < inputStringLen; ii++) {
+    inputString[ii] = '\0';
   }
   inputCharIndex = 0;
   stringComplete = false;
