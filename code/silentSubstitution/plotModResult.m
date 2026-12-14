@@ -1,4 +1,4 @@
-function figHandle = plotModResult(modResult,visible,differenceSpectrumFlag,modContrast)
+function [figHandle, hueRingFigHandle] = plotModResult(modResult,visible,differenceSpectrumFlag,modContrast)
 
 % Set the figure to visible unless we say otherwise. Show the absolute
 % spectrum unless we say otherwise. Default to showing the maximum
@@ -17,6 +17,8 @@ end
 if nargin==3
     modContrast = 1.0;
 end
+
+hueRingFigHandle = [];
 
 % Extract some elements
 whichDirection = modResult.meta.whichDirection;
@@ -153,5 +155,37 @@ ylabel('y chromaticity');
 title(sprintf('Luminance %2.1f cd/m^2',bg_photopicLuminanceCdM2_Y))
 axis square
 
+%% Plot hue ring in a separate figure if present
+if isfield(modResult, 'hueRing') && ~isempty(modResult.hueRing)
+    B_primary = modResult.meta.B_primary;
+    nHueRing = size(modResult.hueRing, 2);
+    highSPDs = B_primary * modResult.hueRing;
+    highXYZ = T_xyz * highSPDs;
+    high_chromaticity_xy = highXYZ(1:2, :) ./ sum(highXYZ, 1);
+
+    hueRingFigHandle = figure('Visible', visible, ...
+        'Name', sprintf('Isoluminant Chromatic Ring (n = %d)', nHueRing));
+    plotChromaticity;
+    hold on
+
+    % Plot the high spectra loci
+    plot(high_chromaticity_xy(1, :), high_chromaticity_xy(2, :), 'o', ...
+        'MarkerEdgeColor', 'w', 'MarkerFaceColor', 'k', 'LineWidth', 1.5, 'MarkerSize', 8);
+
+    % Plot the background locus
+    plot(bg_chromaticity_xy(1), bg_chromaticity_xy(2), 'o', ...
+        'MarkerEdgeColor', 'w', 'MarkerFaceColor', [0.5 0.5 0.5], 'LineWidth', 2, 'MarkerSize', 10);
+
+    % Add text to give the background xy chromaticity values
+    text(bg_chromaticity_xy(1), bg_chromaticity_xy(2) + 0.05, ...
+        sprintf('[%2.2f, %2.2f]', bg_chromaticity_xy(1:2)), ...
+        'HorizontalAlignment', 'center');
+
+    % Labels
+    xlabel('x chromaticity');
+    ylabel('y chromaticity');
+    title(sprintf('Luminance %2.1f cd/m^2 (n = %d)', bg_photopicLuminanceCdM2_Y, nHueRing));
+    axis square
+end
 
 end
