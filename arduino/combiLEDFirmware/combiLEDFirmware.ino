@@ -79,13 +79,17 @@
 //                      Each value defines the high or low setting for each of
 //                      the 8 LEDs. This value is subject to gamma correction
 //                      and 4-bit dithering prior to being passed to the LED.
+//  hueSettings         6x8 uint16 matrix, all between 0 and settingScale.
+//                      Defines 6 target hue vectors (8 LEDs each) for hueWalk
+//                      mode (WF = 7). Updated via HS (48 floats, hue-major).
 //  settingsDirect      8x1 uint16 array, all between 0 and settingScale. This
 //                      stores the settings values when in direct mode.
 //  background          8x1 uint16 array of values 0-65535. Specifies the
 //                      background level for each LED.
 //  bimodalModFlag      Boolean. If set to true, the modulation is bimodal around
 //                      a background. If set to false, the modulation is unimodal
-//                      against the background of the low settings.
+//                      against the background of the low settings. Ignored in
+//                      hueWalk mode (which is always unipolar from background).
 //  fmContrast          Float, between 0 and 1. Defines the contrast of the
 //                      modulation relative to its maximum (mirrored in
 //                      fmContrastU16 for fast integer math).
@@ -105,9 +109,14 @@
 //                        4 - saw-tooth off
 //                        5 - compound modulation
 //                        6 - white noise (frequency not relevant here)
+//                        7 - hueWalk (random walk across 6 hues through background)
 //  fmCycleDurMicroSecs Scalar. The duration in microseconds of the fm waveform.
+//  hueDwellDurMicroSecs Scalar. Dwell duration at each hue in hueWalk mode.
+//  hueTransDurMicroSecs Scalar. Total transition duration (two half-cosines
+//                      through background) between hues in hueWalk mode.
 //  fmPhaseOffset       Float, 0-1. Used to shift the phase of the fm waveform
 //                      (mirrored in fmPhaseOffsetU16 for fast integer math).
+//                      In hueWalk mode, phase 0 is background ramping into a hue.
 //  amWaveformIndex     Scalar. Defines the amplitude modulation profile:
 //                        0 - none
 //                        1 - sinusoid modulation
@@ -196,12 +205,26 @@ bool modulationState = false;       // When we are running, are we modulating?
 
 // Define settings and modulations
 const uint8_t nLEDs = 8;  // the number of LEDs
+const uint8_t nHues = 6;  // number of hue vectors for hueWalk mode
 
 // A default setting, which is bimodal, 100% Light Flux. Uint16 precision
 uint16_t settingsLow[nLEDs]  = { 0, 0, 0, 0, 0, 0, 0, 0 };
 uint16_t settingsHigh[nLEDs] = { 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535 };
 uint16_t background[nLEDs]   = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
 bool bimodalModFlag = true;
+
+// Hue settings matrix for hueWalk mode (6 hues x 8 LEDs, uint16 precision).
+// Each row corresponds to one column of the 8x6 [LED x Hue] settings matrix.
+uint16_t hueSettings[nHues][nLEDs] = {
+  {     0, 51393,     0,     0, 29117, 65535, 65535, 65535 },  // Hue 0
+  {     0,     0,     0,     0, 37014, 65535, 44197,     0 },  // Hue 1
+  {     0,     0, 14634, 65535, 40632,     0,     0,     0 },  // Hue 2
+  { 65535,  7792, 65535, 65535, 36536,     0,     0,     0 },  // Hue 3
+  { 65535, 65535, 65535, 65535, 22020,     0, 59040, 65535 },  // Hue 4
+  { 65535, 65535, 17780,     0, 27145, 65535, 65535, 65535 }   // Hue 5
+};
+uint8_t hueCurrentIdx = 0;   // Currently active hue index (0..nHues-1)
+uint16_t lastHuePhase = 0;   // Tracks phase wrap through 0 (background) to switch hues
 
 // The vector of settings used in direct mode
 uint16_t settingsDirect[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -214,8 +237,8 @@ uint16_t settingsDirect[nLEDs] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 uint16_t ledOnThresh[nLEDs]  = { 1139, 922, 1088, 986, 1370, 1050, 845, 1216 };
 uint16_t ledOffThresh[nLEDs] = {  899, 866, 1058, 970, 1059,  935, 771,  987 };
 
-// Pre-computed valid modulation domain bounds in u (0 = settingsLow, 65535 = settingsHigh).
-// Recomputed whenever settingsLow/High, bimodalModFlag, or gammaTable change.
+// Pre-computed valid modulation domain bounds in u (0 = settingsLow/background, 65535 = settingsHigh/hue).
+// Recomputed whenever settingsLow/High, hueSettings, bimodalModFlag, WF, or gammaTable change.
 uint16_t uMinOff = 0;
 uint16_t uMinOn  = 0;
 uint16_t uMaxOff = 65535U;
@@ -223,7 +246,7 @@ uint16_t uMaxOn  = 65535U;
 bool lowArmIsAllZero  = true;
 bool highArmIsAllZero = false;
 bool spectrumIsOff    = false;
-uint8_t activeLedMask  = 0xFF;  // Bitmask of LEDs with settingsHigh != settingsLow
+uint8_t activeLedMask  = 0xFF;  // Bitmask of active LEDs
 uint8_t needTurnOnMask = 0x00;  // Active LEDs awaiting >= uMinOn after a dark->light jump
 
 // 4-bit integer sigma-delta dithering error accumulator (0..15 per LED).
@@ -254,8 +277,7 @@ uint16_t fmContrastU16 = 65535U;  // Fixed-point mirror of fmContrast for fast i
 uint8_t nActiveLEDs = nLEDs;
 uint8_t ledUpdateOrder[nLEDs] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 
-// A 33-column gamma table (uint16_t precision), PCHIP-interpolated from the
-// original 25-column calibration table.
+// A 33-column gamma table (uint16_t precision)
 uint16_t gammaTable[nLEDs][nGammaLevels] = {
  { 0, 1023, 2292, 3668, 5134, 6677, 8285, 9951, 11666, 13427, 15228, 17070, 18950, 20868, 22827, 24827, 26870, 28959, 31095, 33281, 35517, 37805, 40143, 42532, 44968, 47448, 49965, 52512, 55080, 57656, 60225, 62771, 65535 },
  { 0, 700, 1415, 2244, 3181, 4220, 5355, 6583, 7899, 9301, 10787, 12354, 14001, 15729, 17536, 19422, 21390, 23439, 25572, 27790, 30095, 32490, 34977, 37558, 40238, 43018, 45903, 48894, 51995, 55210, 58540, 61990, 65535 },
@@ -295,13 +317,15 @@ float compoundRange[2]     = { 0.0f, 1.0f };
 // Adjustment to the timing of the internal clock, used to correct for small
 // factory miscalibrations of the oscillator. Values greater than 1 indicate
 // that the arduino internal clock is faster than an external standard clock.
-// All "dur" variables (mod, fmCycle, amCycle, ramp, blink) are multiplied by
-// this factor to correct the achieved timing.
+// All "dur" variables (mod, fmCycle, hueDwell, hueTrans, amCycle, ramp, blink)
+// are multiplied by this factor to correct the achieved timing.
 float clockAdjustFactor = 1.0f;
 
 // Timing variables
 uint8_t fmWaveformIndex = 1;                             // Default to sinusoid
 unsigned long fmCycleDurMicroSecs = round(1e6 / 3.0);    // 3 Hz
+unsigned long hueDwellDurMicroSecs = round(1e6 * 1.5);   // 1.5 s default dwell
+unsigned long hueTransDurMicroSecs = round(1e6 * 0.5);   // 0.5 s default transition
 unsigned long amCycleDurMicroSecs = round(1e6 / 0.1);    // 0.1 Hz
 unsigned long modDurMicroSecs = 0;                       // Set to zero for continuous
 unsigned long blinkDurMicroSecs = round(1e6 * 0.1);      // Blink event duration in microsecs
@@ -328,6 +352,14 @@ float amPhaseScale = 65536.0f / float(amCycleDurMicroSecs);
 float rampPhaseScale = 65535.0f / float(rampDurMicroSecs);
 float recip_settingScale = 1.0f / float(settingScale);
 
+// Return the active FM cycle duration in microseconds (hueWalk uses dwell + transition)
+inline unsigned long getActiveFmCycleDur() {
+  if (fmWaveformIndex == 7) {
+    return hueDwellDurMicroSecs + hueTransDurMicroSecs;
+  }
+  return fmCycleDurMicroSecs;
+}
+
 // Pure-integer power-of-2 LUT lookup with optional linear interpolation.
 // Uses int32_t intermediates to prevent 16-bit signed overflow above 32767.
 inline uint16_t interpLUT(const uint16_t* table, uint16_t x, uint8_t shift, bool interpolate) {
@@ -346,16 +378,24 @@ inline uint16_t interpLUT(const uint16_t* table, uint16_t x, uint8_t shift, bool
   return (uint16_t)(v1 + (((v2 - v1) * (int32_t)frac) >> shift));
 }
 
+// Linear interpolation between two uint16_t endpoints at coordinate u (0..65535)
+inline uint16_t calcLerpU16(uint16_t loVal, uint16_t hiVal, uint16_t u) {
+  if (u == 0U) return loVal;
+  if (u == 65535U) return hiVal;
+  int32_t delta = (int32_t)hiVal - (int32_t)loVal;
+  if (delta >= 0) {
+    return loVal + (uint16_t)(((uint32_t)delta * u) >> 16);
+  } else {
+    return loVal - (uint16_t)(((uint32_t)(-delta) * u) >> 16);
+  }
+}
+
 // Compute linear 16-bit target intensity for one LED at modulation coordinate u (0..65535)
 inline uint16_t calcTargetForLED(uint8_t ledIndex, uint16_t u) {
-  if (u == 0U) return settingsLow[ledIndex];
-  if (u == 65535U) return settingsHigh[ledIndex];
-  int32_t delta = (int32_t)settingsHigh[ledIndex] - (int32_t)settingsLow[ledIndex];
-  if (delta >= 0) {
-    return settingsLow[ledIndex] + (uint16_t)(((uint32_t)delta * u) >> 16);
-  } else {
-    return settingsLow[ledIndex] - (uint16_t)(((uint32_t)(-delta) * u) >> 16);
+  if (fmWaveformIndex == 7) {
+    return calcLerpU16(background[ledIndex], hueSettings[hueCurrentIdx][ledIndex], u);
   }
+  return calcLerpU16(settingsLow[ledIndex], settingsHigh[ledIndex], u);
 }
 
 // Reset the 4-bit dithering error accumulators to zero
@@ -365,20 +405,87 @@ void resetDither() {
   }
 }
 
-// Recompute pre-scaled phase multipliers whenever duration variables change
+// Recompute pre-scaled phase multipliers whenever duration variables or waveform change
 void updatePhaseScales() {
-  if (fmCycleDurMicroSecs > 0) {
+  unsigned long activeFmCycleDur = getActiveFmCycleDur();
+  if (activeFmCycleDur > 0) {
     fmPhaseShift = 0;
-    while ((fmCycleDurMicroSecs >> fmPhaseShift) > 65535UL) {
+    while ((activeFmCycleDur >> fmPhaseShift) > 65535UL) {
       fmPhaseShift++;
     }
-    fmPhaseScaleFP = (uint32_t)((4294967295ULL << fmPhaseShift) / fmCycleDurMicroSecs);
+    fmPhaseScaleFP = (uint32_t)((4294967295ULL << fmPhaseShift) / activeFmCycleDur);
   } else {
     fmPhaseShift = 0;
     fmPhaseScaleFP = 0;
   }
   amPhaseScale   = (amCycleDurMicroSecs > 0) ? (65536.0f / float(amCycleDurMicroSecs)) : 0.0f;
   rampPhaseScale = (rampDurMicroSecs > 0)    ? (65535.0f / float(rampDurMicroSecs))    : 0.0f;
+}
+
+// Constrain global [uMinOff, uMinOn, uMaxOff, uMaxOn] for one LED's (loVal -> hiVal) arm
+void constrainDomainForArm(uint8_t ledIdx, uint16_t loVal, uint16_t hiVal, uint16_t onSafe, uint16_t offSafe) {
+  if (loVal == hiVal) return;
+
+  uint16_t thresholds[2] = { offSafe, onSafe };
+  if (hiVal > loVal) {
+    // LED increases with u -> constrains lower bounds (uMinOff, uMinOn)
+    for (uint8_t t = 0; t < 2; t++) {
+      uint16_t thresh = thresholds[t];
+      uint16_t uReq;
+      if (interpLUT(gammaTable[ledIdx], loVal, gammaShift, true) >= thresh) {
+        uReq = 0U;
+      } else if (interpLUT(gammaTable[ledIdx], hiVal, gammaShift, true) < thresh) {
+        uReq = 65535U;
+      } else {
+        uint32_t lo = 0UL;
+        uint32_t hi = 65535UL;
+        while (lo < hi) {
+          uint16_t mid = (uint16_t)((lo + hi) >> 1);
+          uint16_t g = interpLUT(gammaTable[ledIdx], calcLerpU16(loVal, hiVal, mid), gammaShift, true);
+          if (g >= thresh) {
+            hi = mid;
+          } else {
+            lo = mid + 1UL;
+          }
+        }
+        uReq = (uint16_t)lo;
+      }
+      if (t == 0) {
+        if (uReq > uMinOff) uMinOff = uReq;
+      } else {
+        if (uReq > uMinOn) uMinOn = uReq;
+      }
+    }
+  } else {
+    // LED decreases with u (opponent arm) -> constrains upper bounds (uMaxOff, uMaxOn)
+    for (uint8_t t = 0; t < 2; t++) {
+      uint16_t thresh = thresholds[t];
+      uint16_t uReq;
+      if (interpLUT(gammaTable[ledIdx], hiVal, gammaShift, true) >= thresh) {
+        uReq = 65535U;
+      } else if (interpLUT(gammaTable[ledIdx], loVal, gammaShift, true) < thresh) {
+        uReq = 0U;
+      } else {
+        uint32_t lo = 0UL;
+        uint32_t hi = 65535UL;
+        while (lo < hi) {
+          uint16_t mid = (uint16_t)((lo + hi + 1UL) >> 1);
+          uint16_t g = interpLUT(gammaTable[ledIdx], calcLerpU16(loVal, hiVal, mid), gammaShift, true);
+          if (g >= thresh) {
+            lo = mid;
+          } else {
+            hi = mid - 1UL;
+          }
+        }
+        uReq = (uint16_t)lo;
+      }
+      if (t == 0) {
+        if (uReq < uMaxOff) uMaxOff = uReq;
+      } else {
+        if (uReq < uMaxOn) uMaxOn = uReq;
+      }
+    }
+  }
 }
 
 // Pre-compute the valid domain of modulation coordinate u (0..65535) so that no
@@ -397,77 +504,21 @@ void updateValidDomain() {
   uMaxOn  = 65535U;
 
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
-    if (settingsLow[ii]  > 0U) lowArmIsAllZero  = false;
-    if (settingsHigh[ii] > 0U) highArmIsAllZero = false;
-
-    // Pinned LEDs (including permanently-off LEDs) do not constrain u
-    if (settingsLow[ii] == settingsHigh[ii]) continue;
-
     uint16_t onSafe  = ((ledOnThresh[ii] + 15U) & 0xFFF0U) + onTurnOnMargin;
     uint16_t offSafe = ((ledOffThresh[ii] >> 4) + 1U) << 4;
     if (onSafe  > 65520U) onSafe  = 65520U;
     if (offSafe > 65520U) offSafe = 65520U;
 
-    if (settingsHigh[ii] > settingsLow[ii]) {
-      // LED increases with u -> constrains lower bounds (uMinOff, uMinOn)
-      uint16_t thresholds[2] = { offSafe, onSafe };
-      for (uint8_t t = 0; t < 2; t++) {
-        uint16_t thresh = thresholds[t];
-        uint16_t uReq;
-        if (interpLUT(gammaTable[ii], settingsLow[ii], gammaShift, true) >= thresh) {
-          uReq = 0U;
-        } else if (interpLUT(gammaTable[ii], settingsHigh[ii], gammaShift, true) < thresh) {
-          uReq = 65535U;
-        } else {
-          uint32_t lo = 0UL;
-          uint32_t hi = 65535UL;
-          while (lo < hi) {
-            uint16_t mid = (uint16_t)((lo + hi) >> 1);
-            uint16_t g = interpLUT(gammaTable[ii], calcTargetForLED(ii, mid), gammaShift, true);
-            if (g >= thresh) {
-              hi = mid;
-            } else {
-              lo = mid + 1UL;
-            }
-          }
-          uReq = (uint16_t)lo;
-        }
-        if (t == 0) {
-          if (uReq > uMinOff) uMinOff = uReq;
-        } else {
-          if (uReq > uMinOn) uMinOn = uReq;
-        }
+    if (fmWaveformIndex == 7) {
+      if (background[ii] > 0U) lowArmIsAllZero = false;
+      for (uint8_t hh = 0; hh < nHues; hh++) {
+        if (hueSettings[hh][ii] > 0U) highArmIsAllZero = false;
+        constrainDomainForArm(ii, background[ii], hueSettings[hh][ii], onSafe, offSafe);
       }
     } else {
-      // LED decreases with u (opponent arm) -> constrains upper bounds (uMaxOff, uMaxOn)
-      uint16_t thresholds[2] = { offSafe, onSafe };
-      for (uint8_t t = 0; t < 2; t++) {
-        uint16_t thresh = thresholds[t];
-        uint16_t uReq;
-        if (interpLUT(gammaTable[ii], settingsHigh[ii], gammaShift, true) >= thresh) {
-          uReq = 65535U;
-        } else if (interpLUT(gammaTable[ii], settingsLow[ii], gammaShift, true) < thresh) {
-          uReq = 0U;
-        } else {
-          uint32_t lo = 0UL;
-          uint32_t hi = 65535UL;
-          while (lo < hi) {
-            uint16_t mid = (uint16_t)((lo + hi + 1UL) >> 1);
-            uint16_t g = interpLUT(gammaTable[ii], calcTargetForLED(ii, mid), gammaShift, true);
-            if (g >= thresh) {
-              lo = mid;
-            } else {
-              hi = mid - 1UL;
-            }
-          }
-          uReq = (uint16_t)lo;
-        }
-        if (t == 0) {
-          if (uReq < uMaxOff) uMaxOff = uReq;
-        } else {
-          if (uReq < uMaxOn) uMaxOn = uReq;
-        }
-      }
+      if (settingsLow[ii]  > 0U) lowArmIsAllZero  = false;
+      if (settingsHigh[ii] > 0U) highArmIsAllZero = false;
+      constrainDomainForArm(ii, settingsLow[ii], settingsHigh[ii], onSafe, offSafe);
     }
   }
 
@@ -488,6 +539,8 @@ void updateValidDomain() {
 void setup() {
   // Initialize serial port communication
   Serial.begin(57600);
+  // Seed PRNG from floating analog pins and clock jitter
+  randomSeed(analogRead(A0) ^ (analogRead(A1) << 6) ^ micros());
   // Modify the settings and background if we are simulating
   if (simulatePrizmatix) {
     background[0] = 0;
@@ -561,11 +614,15 @@ void loop() {
       updateCount++;
       // Determine where we are in the fm cycle using incremental timestamps
       // (avoids slow 32-bit modulo division on AVR)
-      while ((currentTime - fmCycleStartTime) >= fmCycleDurMicroSecs) {
-        fmCycleStartTime += fmCycleDurMicroSecs;
+      unsigned long activeFmCycleDur = getActiveFmCycleDur();
+      uint16_t fmPhase = 0;
+      if (activeFmCycleDur > 0) {
+        while ((currentTime - fmCycleStartTime) >= activeFmCycleDur) {
+          fmCycleStartTime += activeFmCycleDur;
+        }
+        uint32_t fmDt = (currentTime - fmCycleStartTime) >> fmPhaseShift;
+        fmPhase = (uint16_t)((fmDt * fmPhaseScaleFP) >> 16);
       }
-      uint32_t fmDt = (currentTime - fmCycleStartTime) >> fmPhaseShift;
-      uint16_t fmPhase = (uint16_t)((fmDt * fmPhaseScaleFP) >> 16);
       // Determine where we are in the am cycle if we have a non-zero amWaveformIndex
       uint16_t amPhase = 0;
       if (amWaveformIndex > 0) {
@@ -645,7 +702,12 @@ void getConfig() {
       updateCompoundRange();
     }
     if (fmWaveformIndex == 6) Serial.println(F("whitenoise"));
+    if (fmWaveformIndex == 7) Serial.println(F("huewalk"));
+    identifyActiveLEDs();
+    updateValidDomain();
+    updatePhaseScales();
     updateFmModTable();
+    setToBackground();
   }
   if (strncmp(inputString, "FQ", 2) == 0) {
     // Carrier modulation frequency (float Hz)
@@ -658,6 +720,41 @@ void getConfig() {
       updatePhaseScales();
     }
     Serial.println(freq);
+  }
+  if (strncmp(inputString, "HS", 2) == 0) {
+    // Hue settings matrix for hueWalk mode (6 hues x 8 LEDs = 48 floats in 0..1),
+    // transmitted hue-by-hue (8 LEDs for Hue 0, then 8 LEDs for Hue 1, ..., Hue 5).
+    Serial.println(F("HS:"));
+    clearInputString();
+    for (uint8_t hh = 0; hh < nHues; hh++) {
+      for (uint8_t ii = 0; ii < nLEDs; ii++) {
+        waitForNewString();
+        float tempFloatLevel = constrain(atof(inputString), 0.0f, 1.0f);
+        hueSettings[hh][ii] = (uint16_t)round(tempFloatLevel * settingScale);
+        Serial.println(hueSettings[hh][ii]);
+        clearInputString();
+      }
+    }
+    identifyActiveLEDs();
+    updateValidDomain();
+    setToBackground();
+  }
+  if (strncmp(inputString, "HT", 2) == 0) {
+    // Hue walk timing parameters (float seconds): dwell duration, then transition duration
+    Serial.println(F("HT:"));
+    clearInputString();
+    waitForNewString();
+    float dwellDur = max(0.0f, atof(inputString));
+    hueDwellDurMicroSecs = round(clockAdjustFactor * 1e6 * dwellDur);
+    Serial.println(dwellDur);
+    clearInputString();
+    waitForNewString();
+    float transDur = max(0.0f, atof(inputString));
+    hueTransDurMicroSecs = round(clockAdjustFactor * 1e6 * transDur);
+    Serial.println(transDur);
+    clearInputString();
+    updatePhaseScales();
+    updateFmModTable();
   }
   if (strncmp(inputString, "MD", 2) == 0) {
     // Modulation duration (float seconds)
@@ -897,13 +994,13 @@ void getConfig() {
     clearInputString();
     Serial.println(micros());
   }
-if (strncmp(inputString, "UT", 2) == 0) {
+  if (strncmp(inputString, "UT", 2) == 0) {
     // Empirically measure and return the LED update time in microseconds
     clearInputString();
     float timePerUpdate = measureLEDUpdateTime();
     Serial.println(timePerUpdate, 2);
   }
-    if (strncmp(inputString, "CF", 2) == 0) {
+  if (strncmp(inputString, "CF", 2) == 0) {
     // Pass a clock adjust factor
     Serial.println(F("CF:"));
     clearInputString();
@@ -994,6 +1091,10 @@ void getRun() {
       }
       resetDither();
       ledCycleIdx = 0;
+      // Re-seed PRNG and initialize hueWalk state for a fresh random sequence
+      randomSeed(micros() ^ analogRead(A0));
+      hueCurrentIdx = (uint8_t)random(nHues);
+      lastHuePhase = fmPhaseOffsetU16;
       modulationState = true;
       modulationStartTime = micros();
       fmCycleStartTime = modulationStartTime;
@@ -1062,7 +1163,7 @@ void updateCompoundRange() {
   // to scale the waveform between 0 and 1. Here we examine
   // waveform across an entire cycle and store the range to be
   // used later to scale the levels to within 0 and 1.
-  if (fmWaveformIndex < 5) return;
+  if (fmWaveformIndex != 5) return;
   compoundRange[0] = 0.0f;
   compoundRange[1] = 1.0f;
   float newRange[2] = { 0.0f, 0.0f };
@@ -1086,7 +1187,18 @@ void identifyActiveLEDs() {
   activeLedMask = 0;
   // Identify those LEDs that are pinned and remove them from the active list
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
-    if (settingsHigh[ii] != settingsLow[ii]) {
+    bool isActive = false;
+    if (fmWaveformIndex == 7) {
+      for (uint8_t hh = 0; hh < nHues; hh++) {
+        if (hueSettings[hh][ii] != background[ii]) {
+          isActive = true;
+          break;
+        }
+      }
+    } else {
+      isActive = (settingsHigh[ii] != settingsLow[ii]);
+    }
+    if (isActive) {
       ledUpdateOrder[nActiveLEDs] = ii;
       activeLedMask |= (1U << ii);
       nActiveLEDs++;
@@ -1135,19 +1247,22 @@ void setToBackground() {
   needTurnOnMask = 0;
 
   // Determine the valid modulation coordinate u for the background state
-  uint16_t uBg = bimodalModFlag ? 32768U : 0U;
+  bool useBimodal = bimodalModFlag && (fmWaveformIndex != 7);
+  uint16_t uBg = useBimodal ? 32768U : 0U;
   if ((uBg == 0U && lowArmIsAllZero) || (uBg == 65535U && highArmIsAllZero)) {
     setToOff();
     return;
   }
 
   // Clamp background into the valid turn-on domain so all active LEDs ignite cleanly
-  uBg = constrain(uBg, uMinOn, uMaxOn);
+  if (fmWaveformIndex != 7) {
+    uBg = constrain(uBg, uMinOn, uMaxOn);
+  }
   spectrumIsOff = false;
 
   for (uint8_t ii = 0; ii < nLEDs; ii++) {
     // Get the valid background setting for this LED and apply gamma correction
-    uint16_t target = calcTargetForLED(ii, uBg);
+    uint16_t target = (fmWaveformIndex == 7) ? background[ii] : calcTargetForLED(ii, uBg);
     uint16_t val = interpLUT(gammaTable[ii], target, gammaShift, true);
     // Convert the 16-bit setting to a 12-bit integer
     int settingLED = (int)(((uint32_t)val * maxLevelVal + 32767UL) / settingScale);
@@ -1180,12 +1295,23 @@ void setToOff() {
 
 void updateLED(uint16_t fmPhase, uint16_t amPhase, uint16_t rampPhase, uint8_t ledIndex) {
   // 1. Get the FM level (0..65535); uint16_t addition wraps phase modulo 65536 automatically
-  uint16_t level = interpLUT(fmModTable, fmPhase + fmPhaseOffsetU16, fmShift, interpolateFmWaveform);
+  uint16_t effFmPhase = fmPhase + fmPhaseOffsetU16;
+  if (fmWaveformIndex == 7) {
+    // Switch to a new random hue (distinct from current) when phase wraps through 0 (background)
+    if (effFmPhase < lastHuePhase) {
+      uint8_t nextHue = (uint8_t)random(nHues - 1);
+      if (nextHue >= hueCurrentIdx) nextHue++;
+      hueCurrentIdx = nextHue;
+    }
+    lastHuePhase = effFmPhase;
+  }
+  uint16_t level = interpLUT(fmModTable, effFmPhase, fmShift, interpolateFmWaveform);
 
   // 2. Compute modulation magnitude and apply contrast, AM, and Ramp (skipping inactive terms)
+  bool useBimodal = bimodalModFlag && (fmWaveformIndex != 7);
   bool isPos = true;
   uint32_t mag;
-  if (bimodalModFlag) {
+  if (useBimodal) {
     isPos = (level >= 32768U);
     mag = isPos ? (level - 32768U) : (32768U - level);  // 0..32768
   } else {
@@ -1204,9 +1330,10 @@ void updateLED(uint16_t fmPhase, uint16_t amPhase, uint16_t rampPhase, uint8_t l
     mag = (mag * rampVal) >> 16;
   }
 
-  // 3. Map to unified modulation coordinate u in [0, 65535] (0 = settingsLow, 65535 = settingsHigh)
+  // 3. Map to unified modulation coordinate u in [0, 65535]
+  //    (0 = settingsLow or background, 65535 = settingsHigh or active hue)
   uint16_t u;
-  if (bimodalModFlag) {
+  if (useBimodal) {
     if (isPos) {
       u = (mag >= 32767UL) ? 65535U : (uint16_t)(32768UL + mag);
     } else {
@@ -1306,9 +1433,10 @@ void updateFmModTable() {
   }
   if (attemptToInterpolateWaveforms) {
     // Set the interpolateFmWaveform state to false unless the waveform
-    // is continuous (sinusoid, saw-tooth, or compound)
+    // is continuous (sinusoid, saw-tooth, compound, or hueWalk)
     if ((fmWaveformIndex == 1) || (fmWaveformIndex == 3) ||
-        (fmWaveformIndex == 4) || (fmWaveformIndex == 5)) {
+        (fmWaveformIndex == 4) || (fmWaveformIndex == 5) ||
+        (fmWaveformIndex == 7)) {
       interpolateFmWaveform = true;
     } else {
       interpolateFmWaveform = false;
@@ -1359,6 +1487,25 @@ float calcFrequencyModulation(float fmCyclePhase) {
   // creating a chromatic scintillation
   if (fmWaveformIndex == 6) {
     level = float(random(settingScale)) * recip_settingScale;
+  }
+  // hueWalk: phase 0 is background (0.0); rising half-cosine over T_trans/2 to active hue (1.0),
+  // dwell at 1.0 for T_dwell, then falling half-cosine over T_trans/2 back to background (0.0).
+  if (fmWaveformIndex == 7) {
+    float totalDur = float(hueDwellDurMicroSecs + hueTransDurMicroSecs);
+    if ((totalDur <= 0.0f) || (hueTransDurMicroSecs == 0UL)) {
+      level = 1.0f;
+    } else {
+      float halfTransFrac = 0.5f * float(hueTransDurMicroSecs) / totalDur;
+      if (fmCyclePhase < halfTransFrac) {
+        float s = fmCyclePhase / halfTransFrac;
+        level = (1.0f - cos(pi * s)) * 0.5f;
+      } else if (fmCyclePhase > (1.0f - halfTransFrac)) {
+        float s = (fmCyclePhase - (1.0f - halfTransFrac)) / halfTransFrac;
+        level = (1.0f + cos(pi * s)) * 0.5f;
+      } else {
+        level = 1.0f;
+      }
+    }
   }
   return level;
 }
@@ -1462,11 +1609,13 @@ void updateGammaTable() {
 
 void updateDurVariables(float oldClockAdjustFactor, float newClockAdjustFactor) {
   float ratio = newClockAdjustFactor / oldClockAdjustFactor;
-  fmCycleDurMicroSecs = round(float(fmCycleDurMicroSecs) * ratio);
-  amCycleDurMicroSecs = round(float(amCycleDurMicroSecs) * ratio);
-  modDurMicroSecs     = round(float(modDurMicroSecs) * ratio);
-  blinkDurMicroSecs   = round(float(blinkDurMicroSecs) * ratio);
-  rampDurMicroSecs    = round(float(rampDurMicroSecs) * ratio);
+  fmCycleDurMicroSecs  = round(float(fmCycleDurMicroSecs) * ratio);
+  hueDwellDurMicroSecs = round(float(hueDwellDurMicroSecs) * ratio);
+  hueTransDurMicroSecs = round(float(hueTransDurMicroSecs) * ratio);
+  amCycleDurMicroSecs  = round(float(amCycleDurMicroSecs) * ratio);
+  modDurMicroSecs      = round(float(modDurMicroSecs) * ratio);
+  blinkDurMicroSecs    = round(float(blinkDurMicroSecs) * ratio);
+  rampDurMicroSecs     = round(float(rampDurMicroSecs) * ratio);
 
   // Update the pre-computed phase scale variables
   updatePhaseScales();
@@ -1481,6 +1630,8 @@ float measureLEDUpdateTime() {
   // Save state modified during the test
   float savedFmContrast = fmContrast;
   uint16_t savedFmContrastU16 = fmContrastU16;
+  uint8_t savedHueIdx = hueCurrentIdx;
+  uint16_t savedLastHuePhase = lastHuePhase;
   fmContrast = 0.0f;
   fmContrastU16 = 0U;
 
@@ -1488,6 +1639,7 @@ float measureLEDUpdateTime() {
   uint8_t nTestLEDs = (nActiveLEDs > 0) ? nActiveLEDs : nLEDs;
   uint8_t testCycleIdx = 0;
 
+  unsigned long activeFmCycleDur = getActiveFmCycleDur();
   unsigned long testStartTime = 0;
   unsigned long testEndTime = 0;
   unsigned long testFmCycleStartTime = 0;
@@ -1515,11 +1667,14 @@ float measureLEDUpdateTime() {
       unsigned long elapsedTime = currentTime - testStartTime;
 
       // Determine where we are in the fm cycle (matching loop() fixed-point math)
-      while ((currentTime - testFmCycleStartTime) >= fmCycleDurMicroSecs) {
-        testFmCycleStartTime += fmCycleDurMicroSecs;
+      uint16_t fmPhase = 0;
+      if (activeFmCycleDur > 0) {
+        while ((currentTime - testFmCycleStartTime) >= activeFmCycleDur) {
+          testFmCycleStartTime += activeFmCycleDur;
+        }
+        uint32_t fmDt = (currentTime - testFmCycleStartTime) >> fmPhaseShift;
+        fmPhase = (uint16_t)((fmDt * fmPhaseScaleFP) >> 16);
       }
-      uint32_t fmDt = (currentTime - testFmCycleStartTime) >> fmPhaseShift;
-      uint16_t fmPhase = (uint16_t)((fmDt * fmPhaseScaleFP) >> 16);
 
       // Determine where we are in the am cycle if active
       uint16_t amPhase = 0;
@@ -1553,9 +1708,11 @@ float measureLEDUpdateTime() {
     }
   }
 
-  // Restore saved contrast
+  // Restore saved state
   fmContrast = savedFmContrast;
   fmContrastU16 = savedFmContrastU16;
+  hueCurrentIdx = savedHueIdx;
+  lastHuePhase = savedLastHuePhase;
 
   // Convert raw Arduino micros() per update to true wall-clock microseconds
   float timePerUpdate = (float(testEndTime - testStartTime) / float(nTestUpdates)) / clockAdjustFactor;

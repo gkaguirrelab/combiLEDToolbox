@@ -1,15 +1,15 @@
-function settingsHighMatrix = designIsolumChromaRing(modResult, n, varargin)
+function modResultOut = addHueRing(modResult, n, varargin)
 % Design maximally chromatic, isoluminant settings at n evenly spaced xy angles
 %
 % Syntax:
-%   settingsHighMatrix = designIsoluminantChromaticRing(modResult, n)
+%   modResultOut = addHueRing(modResult, n)
 %
 % Description:
-%   Takes an existing modResult struct, calculates the photopic luminance of
-%   its background spectrum, and finds primary settings that match this
-%   luminance while maximizing distance from the center of the CIE 1931 xy
-%   chromaticity diagram at n evenly spaced angular positions. Generates a
-%   figure showing the background and all high spectra on the xy diagram.
+%   Takes an existing modResult struct, calculates the photopic luminance
+%   and CIE 1931 xy chromaticity of its background spectrum, and finds
+%   primary settings that match this luminance while maximizing distance
+%   from the background xy chromaticity (or a specified xyCenter) at n
+%   evenly spaced angular positions.
 %
 % Inputs:
 %   modResult             - Struct. A modResult struct returned by
@@ -19,39 +19,38 @@ function settingsHighMatrix = designIsolumChromaRing(modResult, n, varargin)
 %
 % Optional key/value pairs:
 %   'xyCenter'            - 1x2 vector. The [x, y] origin from which
-%                           distance is maximized. Defaults to [1/3, 1/3].
+%                           distance is maximized. If empty (default),
+%                           uses the xy chromaticity of the background.
 %   'startAngleDeg'       - Scalar. Starting angle in degrees. Default 0.
 %   'primaryHeadRoom'     - Scalar or 1xnPrimaries vector. Headroom from
 %                           the [0, 1] primary limits. If empty, inherits
 %                           from modResult.meta.p.primaryHeadRoom (or 0).
-%   'visible'             - Char. Figure visibility ('on' or 'off').
-%                           Default 'on'.
 %   'verbose'             - Logical. Display optimization info. Default false.
 %
 % Outputs:
-%   settingsHighMatrix    - nPrimaries x n matrix. Each column contains the
-%                           primary settings for one angular position.
+%   modResultOut          - modResult structure with the added field
+%                           hueRing that contains the nPrimaries x n
+%                           matrix. Each column contains the primary
+%                           settings for one angular position.
 %
 % Examples:
 %{
-    settingsHighMatrix = designIsoluminantChromaticRing(modResult, 12);
+    modResultOut = addHueRing(modResult, n);
 %}
 
 %% Parse inputs
 p = inputParser;
 p.addRequired('modResult', @isstruct);
 p.addRequired('n', @(x) isnumeric(x) && isscalar(x) && x >= 1 && mod(x,1) == 0);
-p.addParameter('xyCenter', [1/3, 1/3], @(x) isnumeric(x) && numel(x) == 2);
+p.addParameter('xyCenter', [], @(x) isempty(x) || (isnumeric(x) && numel(x) == 2));
 p.addParameter('startAngleDeg', 0, @(x) isnumeric(x) && isscalar(x));
 p.addParameter('primaryHeadRoom', [], @isnumeric);
-p.addParameter('visible', 'on', @ischar);
 p.addParameter('verbose', false, @islogical);
 p.parse(modResult, n, varargin{:});
 
-xyCenter = p.Results.xyCenter(:)';
+xyCenter = p.Results.xyCenter;
 startAngleDeg = p.Results.startAngleDeg;
 primaryHeadRoom = p.Results.primaryHeadRoom;
-visible = p.Results.visible;
 verbose = p.Results.verbose;
 
 %% Extract device & background properties from modResult
@@ -90,6 +89,13 @@ M_sum = sum(M_xyz, 1);
 bg_photopicLuminanceCdM2_Y = T_xyz(2, :) * backgroundSPD;
 bg_chromaticity_xy = (T_xyz(1:2, :) * backgroundSPD) / sum(T_xyz * backgroundSPD);
 
+% Use background xy chromaticity as xyCenter if not explicitly provided
+if isempty(xyCenter)
+    xyCenter = bg_chromaticity_xy(:)';
+else
+    xyCenter = xyCenter(:)';
+end
+
 %% Set up solver options
 V = ver;
 hasOptimToolbox = any(strcmp({V.Name}, 'Optimization Toolbox'));
@@ -114,7 +120,6 @@ end
 %% Solve for each of the n evenly spaced angles
 anglesDeg = mod(startAngleDeg + (0:n-1) * (360 / n), 360);
 settingsHighMatrix = nan(nPrimaries, n);
-high_chromaticity_xy = nan(2, n);
 
 x0 = xyCenter(1);
 y0 = xyCenter(2);
@@ -153,33 +158,11 @@ for ii = 1:n
     end
 
     settingsHighMatrix(:, ii) = settingsHigh;
-    highSPD = B_primary * settingsHigh;
-    high_chromaticity_xy(:, ii) = (T_xyz(1:2, :) * highSPD) / sum(T_xyz * highSPD);
 end
 
-%% Plot background and high spectra on the CIE xy chromaticity diagram
-figure('Visible', visible, 'Name', sprintf('Isoluminant Chromatic Ring (n = %d)', n));
-plotChromaticity;
-hold on
-
-% Plot the high spectra loci
-plot(high_chromaticity_xy(1, :), high_chromaticity_xy(2, :), 'o', ...
-    'MarkerEdgeColor', 'w', 'MarkerFaceColor', 'k', 'LineWidth', 1.5, 'MarkerSize', 8);
-
-% Plot the background locus
-plot(bg_chromaticity_xy(1), bg_chromaticity_xy(2), 'o', ...
-    'MarkerEdgeColor', 'w', 'MarkerFaceColor', [0.5 0.5 0.5], 'LineWidth', 2, 'MarkerSize', 10);
-
-% Add text to give the background xy chromaticity values
-text(bg_chromaticity_xy(1), bg_chromaticity_xy(2) + 0.05, ...
-    sprintf('[%2.2f, %2.2f]', bg_chromaticity_xy(1:2)), ...
-    'HorizontalAlignment', 'center');
-
-% Labels
-xlabel('x chromaticity');
-ylabel('y chromaticity');
-title(sprintf('Luminance %2.1f cd/m^2 (n = %d)', bg_photopicLuminanceCdM2_Y, n));
-axis square
+% Store the hueRing in the modResult
+modResultOut = modResult;
+modResultOut.hueRing = settingsHighMatrix;
 
 end
 

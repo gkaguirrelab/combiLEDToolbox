@@ -7,6 +7,7 @@ classdef CombiLEDcontrol < handle
     properties (Constant)
 
         nPrimaries = 8;
+        nHues = 6;
         baudrate = 57600;
         nGammaParams = 6;
     end
@@ -25,6 +26,7 @@ classdef CombiLEDcontrol < handle
         timePerLEDUpdateMicroSecs = []
         settingsHigh = [1,1,1,1,1,1,1,1]
         settingsLow = [0,0,0,0,0,0,0,0]
+        hueSettings = []
         identifierString % String returned by Arduino that uniquely identifies a given CombiLED
 
     end
@@ -122,6 +124,8 @@ classdef CombiLEDcontrol < handle
         setCompoundModulation(obj,compoundHarmonics,compoundAmplitudes,compoundPhases)
         setWaveformIndex(obj,waveformIndex)
         setBlinkDuration(obj,blinkDurSecs)
+        setHueRing(obj,hueRingInput)
+        setHueWalkTiming(obj,dwellDurSecs,transDurSecs)
         setGamma(obj,gammaTable)
         setDirectModeGamma(obj,boolGammaCorrect)
         setLEDUpdateOrder(obj,ledUpdateOrder)
